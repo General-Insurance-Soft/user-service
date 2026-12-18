@@ -12,6 +12,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.NoHandlerFoundException;
 
 import app.g_agent.user_service.service.JwtService.InvalidTokenException;
@@ -64,6 +65,12 @@ public class GlobalExceptionHandler {
 	@ExceptionHandler(InvalidTokenException.class)
 	public ResponseEntity<Object> handleInvalidTokenException(InvalidTokenException ex) {
 		return new ResponseEntity<>(Map.of("error", ex.getMessage()), HttpStatus.BAD_REQUEST);
+	}
+
+	@ExceptionHandler(ResponseStatusException.class)
+	public ResponseEntity<Object> handleResponseStatusException(ResponseStatusException ex) {
+		return ResponseEntity.status(ex.getStatusCode())
+				.body(Map.of("message", ex.getReason() == null ? "Request could not be completed." : ex.getReason()));
 	}
 
 	@ExceptionHandler(Exception.class)
