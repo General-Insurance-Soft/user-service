@@ -45,12 +45,6 @@ public class SmsSettings {
 	@Column(name = "blocked_days", nullable = false, length = 64)
 	private String blockedDays;
 
-	@Column(name = "send_on_public_holidays", nullable = false)
-	private boolean sendOnPublicHolidays;
-
-	@Column(name = "send_on_calendar_events", nullable = false)
-	private boolean sendOnCalendarEvents;
-
 	@Column(name = "birthday_messages_enabled", nullable = false)
 	private boolean birthdayMessagesEnabled;
 
@@ -140,22 +134,6 @@ public class SmsSettings {
 
 	public void setBlockedDays(String blockedDays) {
 		this.blockedDays = blockedDays;
-	}
-
-	public boolean isSendOnPublicHolidays() {
-		return sendOnPublicHolidays;
-	}
-
-	public void setSendOnPublicHolidays(boolean sendOnPublicHolidays) {
-		this.sendOnPublicHolidays = sendOnPublicHolidays;
-	}
-
-	public boolean isSendOnCalendarEvents() {
-		return sendOnCalendarEvents;
-	}
-
-	public void setSendOnCalendarEvents(boolean sendOnCalendarEvents) {
-		this.sendOnCalendarEvents = sendOnCalendarEvents;
 	}
 
 	public boolean isBirthdayMessagesEnabled() {

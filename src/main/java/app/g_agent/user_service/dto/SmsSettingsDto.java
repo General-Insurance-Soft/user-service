@@ -12,8 +12,6 @@ public record SmsSettingsDto(
 		LocalTime sendWindowStart,
 		LocalTime sendWindowEnd,
 		List<DayOfWeek> blockedDays,
-		boolean sendOnPublicHolidays,
-		boolean sendOnCalendarEvents,
 		boolean birthdayMessagesEnabled,
 		boolean policyExpiryRemindersEnabled,
 		int policyExpiryDaysBefore,

@@ -17,8 +17,6 @@ public record SmsSettingsRequest(
 		@NotNull LocalTime sendWindowStart,
 		@NotNull LocalTime sendWindowEnd,
 		@NotNull List<@NotNull DayOfWeek> blockedDays,
-		boolean sendOnPublicHolidays,
-		boolean sendOnCalendarEvents,
 		boolean birthdayMessagesEnabled,
 		boolean policyExpiryRemindersEnabled,
 		@Min(1) @Max(365) int policyExpiryDaysBefore,

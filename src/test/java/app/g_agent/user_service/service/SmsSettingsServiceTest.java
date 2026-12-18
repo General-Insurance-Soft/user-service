@@ -1,7 +1,6 @@
 package app.g_agent.user_service.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -59,7 +58,7 @@ class SmsSettingsServiceTest {
 		});
 		SmsSettingsRequest settingsRequest = new SmsSettingsRequest(true, " Africa/Nairobi ",
 				LocalTime.of(8, 0), LocalTime.of(20, 0), List.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY),
-				false, false, false, false, 7, true, 100, "+254700000000", 90);
+				false, false, 7, true, 100, "+254700000000", 90);
 
 		var result = service.createSettings(request, settingsRequest);
 
@@ -73,7 +72,6 @@ class SmsSettingsServiceTest {
 		assertEquals("+254700000000", storedSettings.getCreditAlertPhone());
 		assertEquals(9L, result.id());
 		assertEquals(List.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY), result.blockedDays());
-		assertFalse(result.sendOnPublicHolidays());
 		assertEquals(90, result.retentionDays());
 	}
 

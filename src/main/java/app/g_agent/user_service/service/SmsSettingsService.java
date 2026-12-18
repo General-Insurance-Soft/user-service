@@ -111,8 +111,6 @@ public class SmsSettingsService {
 				.sorted(Comparator.comparingInt(DayOfWeek::getValue))
 				.map(DayOfWeek::name)
 				.collect(Collectors.joining(",")));
-		settings.setSendOnPublicHolidays(request.sendOnPublicHolidays());
-		settings.setSendOnCalendarEvents(request.sendOnCalendarEvents());
 		settings.setBirthdayMessagesEnabled(request.birthdayMessagesEnabled());
 		settings.setPolicyExpiryRemindersEnabled(request.policyExpiryRemindersEnabled());
 		settings.setPolicyExpiryDaysBefore(request.policyExpiryDaysBefore());
@@ -131,7 +129,6 @@ public class SmsSettingsService {
 						.toList();
 		return new SmsSettingsDto(settings.getId(), settings.isEnabled(), settings.getTimeZone(),
 				settings.getSendWindowStart(), settings.getSendWindowEnd(), blockedDays,
-				settings.isSendOnPublicHolidays(), settings.isSendOnCalendarEvents(),
 				settings.isBirthdayMessagesEnabled(),
 				settings.isPolicyExpiryRemindersEnabled(), settings.getPolicyExpiryDaysBefore(),
 				settings.isLowCreditAlertsEnabled(), settings.getLowCreditThreshold(), settings.getCreditAlertPhone(),
