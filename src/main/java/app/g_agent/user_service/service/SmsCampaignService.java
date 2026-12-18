@@ -1,0 +1,504 @@
+package app.g_agent.user_service.service;
+
+import java.text.ParseException;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
+import com.fasterxml.jackson.databind.JsonNode;
+
+import app.g_agent.user_service.dto.SmsCampaignDto;
+import app.g_agent.user_service.dto.SmsCampaignRecipientDto;
+import app.g_agent.user_service.dto.SmsCampaignRequest;
+import app.g_agent.user_service.dto.SmsRecipientRequest;
+import app.g_agent.user_service.model.CalendarEvent;
+import app.g_agent.user_service.model.SmsCampaign;
+import app.g_agent.user_service.model.SmsCampaignRecipient;
+import app.g_agent.user_service.model.SmsSettings;
+import app.g_agent.user_service.model.User;
+import app.g_agent.user_service.repository.CalendarEventRepository;
+import app.g_agent.user_service.repository.SmsCampaignRepository;
+import app.g_agent.user_service.repository.SmsSettingsRepository;
+import jakarta.servlet.http.HttpServletRequest;
+import net.fortuna.ical4j.model.DateTime;
+import net.fortuna.ical4j.model.Recur;
+import net.fortuna.ical4j.model.parameter.Value;
+
+@Service
+public class SmsCampaignService {
+
+	private static final int MAX_RECIPIENTS = 500;
+	private static final int PROVIDER_BATCH_SIZE = 100;
+	private static final DateTimeFormatter ICAL_DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
+	private static final Pattern MOBILE_PATTERN = Pattern.compile("^\\+?[1-9][0-9]{7,14}$");
+
+	private final SmsCampaignRepository campaignRepository;
+	private final SmsSettingsRepository settingsRepository;
+	private final CalendarEventRepository eventRepository;
+	private final CelcomSmsClient celcomSmsClient;
+	private final ContextService contextService;
+
+	public SmsCampaignService(SmsCampaignRepository campaignRepository,
+			SmsSettingsRepository settingsRepository,
+			CalendarEventRepository eventRepository,
+			CelcomSmsClient celcomSmsClient,
+			ContextService contextService) {
+		this.campaignRepository = campaignRepository;
+		this.settingsRepository = settingsRepository;
+		this.eventRepository = eventRepository;
+		this.celcomSmsClient = celcomSmsClient;
+		this.contextService = contextService;
+	}
+
+	@Transactional(readOnly = true)
+	public List<SmsCampaignDto> getCampaigns(HttpServletRequest request) {
+		Long organizationId = getCurrentUser(request).getOrganization().getId();
+		return campaignRepository.findTop100ByOrganizationIdOrderByCreatedAtDesc(organizationId).stream()
+				.map(this::toDto)
+				.toList();
+	}
+
+	@Transactional
+	public SmsCampaignDto sendNow(HttpServletRequest request, SmsCampaignRequest input) {
+		User user = getCurrentUser(request);
+		Long organizationId = user.getOrganization().getId();
+		SmsSettings settings = requireEnabledSettings(organizationId);
+		if (!isWithinSendPolicy(settings, ZonedDateTime.now(ZoneId.of(settings.getTimeZone())))) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT,
+					"SMS cannot be sent now because it is outside the configured sending window or on a blocked day.");
+		}
+
+		SmsCampaign campaign = createCampaign(user, input, "BULK");
+		campaign.setStatus("SENDING");
+		campaign = campaignRepository.save(campaign);
+		deliver(campaign, null, LocalDateTime.now(ZoneId.of(settings.getTimeZone())));
+		return toDto(campaign);
+	}
+
+	@Transactional
+	public SmsCampaignDto schedule(HttpServletRequest request, SmsCampaignRequest input) {
+		User user = getCurrentUser(request);
+		Long organizationId = user.getOrganization().getId();
+		requireEnabledSettings(organizationId);
+
+		SmsCampaign campaign = createCampaign(user, input, "SCHEDULED");
+		ZoneId zone = ZoneId.of(campaign.getTimeZone());
+		if (!campaign.getScheduledAt().atZone(zone).toInstant().isAfter(Instant.now())) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Scheduled time must be in the future.");
+		}
+		campaign.setStatus("SCHEDULED");
+		campaign.setNextRunAt(campaign.getScheduledAt().atZone(zone).toInstant());
+		campaign = campaignRepository.save(campaign);
+		return toDto(campaign);
+	}
+
+	@Transactional
+	public void cancel(HttpServletRequest request, Long campaignId) {
+		Long organizationId = getCurrentUser(request).getOrganization().getId();
+		SmsCampaign campaign = campaignRepository.findByIdAndOrganizationId(campaignId, organizationId)
+				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "SMS campaign not found."));
+		if (!"SCHEDULED".equals(campaign.getStatus())) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "Only pending scheduled campaigns can be cancelled.");
+		}
+		campaign.setStatus("CANCELLED");
+		campaign.setNextRunAt(null);
+		campaignRepository.save(campaign);
+	}
+
+	@Transactional(readOnly = true)
+	public JsonNode getBalance(HttpServletRequest request) {
+		getCurrentUser(request);
+		try {
+			return celcomSmsClient.getBalance();
+		} catch (SmsProviderException exception) {
+			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, exception.getMessage());
+		}
+	}
+
+	@Scheduled(fixedDelayString = "${sms.scheduler.delay-ms:60000}")
+	@Transactional
+	public void dispatchDueCampaigns() {
+		List<SmsCampaign> dueCampaigns = campaignRepository.findDueCampaigns(Instant.now(), PageRequest.of(0, 20));
+		for (SmsCampaign campaign : dueCampaigns) {
+			SmsSettings settings = getSettings(campaign.getOrganizationId());
+			if (settings == null || !settings.isEnabled()) {
+				continue;
+			}
+
+			ZoneId zone;
+			try {
+				zone = ZoneId.of(campaign.getTimeZone());
+			} catch (DateTimeException exception) {
+				campaign.setStatus("FAILED");
+				campaign.setNextRunAt(null);
+				setAllRecipientsFailed(campaign, "The campaign time zone is invalid.");
+				continue;
+			}
+			ZoneId policyZone;
+			try {
+				policyZone = ZoneId.of(settings.getTimeZone());
+			} catch (DateTimeException exception) {
+				campaign.setStatus("FAILED");
+				campaign.setNextRunAt(null);
+				setAllRecipientsFailed(campaign, "The SMS settings time zone is invalid.");
+				continue;
+			}
+			if (!isWithinSendPolicy(settings, ZonedDateTime.now(policyZone))) {
+				continue;
+			}
+
+			if (campaign.getCalendarEventId() != null) {
+				CalendarEvent event = eventRepository.findByIdAndOrganizationId(
+						campaign.getCalendarEventId(), campaign.getOrganizationId()).orElse(null);
+				if (event == null) {
+					campaign.setStatus("CANCELLED");
+					campaign.setNextRunAt(null);
+					continue;
+				}
+				campaign.setCalendarEventTitle(event.getTitle());
+			}
+
+			deliver(campaign, campaign.getCalendarEventTitle(), campaign.getScheduledAt());
+			advanceSchedule(campaign, zone);
+		}
+	}
+
+	@Scheduled(cron = "0 0 3 * * *")
+	@Transactional
+	public void purgeExpiredCampaigns() {
+		for (SmsSettings settings : settingsRepository.findAll()) {
+			Integer retentionDays = settings.getRetentionDays();
+			if (retentionDays != null && retentionDays > 0) {
+				campaignRepository.deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
+						settings.getOrganizationId(), LocalDateTime.now().minusDays(retentionDays), "SCHEDULED");
+			}
+		}
+	}
+
+	private SmsCampaign createCampaign(User user, SmsCampaignRequest input, String type) {
+		validateRecipients(input.recipients());
+		SmsCampaign campaign = new SmsCampaign();
+		campaign.setOrganizationId(user.getOrganization().getId());
+		campaign.setName(input.name().trim());
+		campaign.setMessage(input.message().trim());
+		campaign.setType(type);
+		campaign.setCreatedBy(user.getId());
+		campaign.setUpdatedBy(user.getId());
+
+		if ("SCHEDULED".equals(type) && input.calendarEventId() != null) {
+			if (input.scheduledAt() != null || (input.recurrenceRule() != null && !input.recurrenceRule().isBlank())) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+						"When a calendar event is selected, its date and recurrence are used automatically.");
+			}
+			CalendarEvent event = eventRepository.findByIdAndOrganizationId(
+					input.calendarEventId(), campaign.getOrganizationId())
+					.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+							"Calendar event not found for this organization."));
+			String eventZone = event.getCalendar().getTimeZone();
+			ZoneId zone = ZoneId.of(eventZone);
+			LocalDateTime now = LocalDateTime.now(zone);
+			LocalDateTime firstOccurrence = event.getStartAt();
+			String eventRule = normalizeRecurrenceRule(event.getRecurrenceRule());
+			if (firstOccurrence.atZone(zone).toInstant().isBefore(Instant.now())) {
+				firstOccurrence = nextOccurrence(event.getStartAt(), eventRule, now);
+			}
+			if (firstOccurrence == null) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+						"This calendar event has no future occurrences to schedule.");
+			}
+			campaign.setCalendarEventId(event.getId());
+			campaign.setCalendarEventTitle(event.getTitle());
+			campaign.setTimeZone(eventZone);
+			campaign.setScheduledAt(firstOccurrence);
+			campaign.setRecurrenceSeedAt(event.getStartAt());
+			campaign.setRecurrenceRule(eventRule);
+		} else if ("SCHEDULED".equals(type)) {
+			if (input.scheduledAt() == null) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a scheduled date and time.");
+			}
+			String timeZone = input.timeZone() == null || input.timeZone().isBlank()
+					? getSettings(campaign.getOrganizationId()).getTimeZone()
+					: input.timeZone().trim();
+			ZoneId zone;
+			try {
+				zone = ZoneId.of(timeZone);
+			} catch (DateTimeException exception) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Use a valid IANA time zone.");
+			}
+			String recurrenceRule = normalizeRecurrenceRule(input.recurrenceRule());
+			campaign.setTimeZone(zone.getId());
+			campaign.setScheduledAt(input.scheduledAt());
+			campaign.setRecurrenceSeedAt(input.scheduledAt());
+			campaign.setRecurrenceRule(recurrenceRule);
+		}
+
+		for (SmsRecipientRequest recipientRequest : input.recipients()) {
+			SmsCampaignRecipient recipient = new SmsCampaignRecipient();
+			recipient.setFirstName(normalizeName(recipientRequest.firstName()));
+			recipient.setLastName(normalizeName(recipientRequest.lastName()));
+			recipient.setMiddleName(normalizeName(recipientRequest.middleName()));
+			recipient.setMobile(normalizeMobile(recipientRequest.mobile()));
+			recipient.setStatus("PENDING");
+			campaign.addRecipient(recipient);
+		}
+		return campaign;
+	}
+
+	private void validateRecipients(List<SmsRecipientRequest> recipients) {
+		if (recipients == null || recipients.isEmpty()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Select at least one recipient.");
+		}
+		if (recipients.size() > MAX_RECIPIENTS) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+					"A campaign can contain at most " + MAX_RECIPIENTS + " recipients.");
+		}
+		Set<String> mobileNumbers = new HashSet<>();
+		for (SmsRecipientRequest recipient : recipients) {
+			if (!mobileNumbers.add(normalizeMobile(recipient.mobile()))) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+						"A mobile number can only appear once in a campaign.");
+			}
+		}
+	}
+
+	private String normalizeMobile(String value) {
+		String mobile = value.trim().replaceAll("[\\s()-]", "");
+		if (mobile.startsWith("0")) {
+			mobile = "254" + mobile.substring(1);
+		} else if (mobile.startsWith("+254")) {
+			mobile = mobile.substring(1);
+		}
+		if (!MOBILE_PATTERN.matcher(mobile).matches()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "A recipient has an invalid mobile number.");
+		}
+		return mobile;
+	}
+
+	private String normalizeName(String value) {
+		return value == null || value.isBlank() ? "" : value.trim();
+	}
+
+	private SmsSettings requireEnabledSettings(Long organizationId) {
+		SmsSettings settings = getSettings(organizationId);
+		if (settings == null) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT,
+					"Configure SMS delivery settings before sending or scheduling messages.");
+		}
+		if (!settings.isEnabled()) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT,
+					"Enable SMS delivery in General System Settings before sending messages.");
+		}
+		return settings;
+	}
+
+	private SmsSettings getSettings(Long organizationId) {
+		return settingsRepository.findByOrganizationIdOrderById(organizationId).stream().findFirst().orElse(null);
+	}
+
+	private boolean isWithinSendPolicy(SmsSettings settings, ZonedDateTime currentTime) {
+		if (settings.getBlockedDays() != null && !settings.getBlockedDays().isBlank()) {
+			boolean blocked = Arrays.stream(settings.getBlockedDays().split(","))
+					.map(String::trim)
+					.anyMatch(day -> day.equalsIgnoreCase(currentTime.getDayOfWeek().name()));
+			if (blocked) {
+				return false;
+			}
+		}
+		var time = currentTime.toLocalTime();
+		var start = settings.getSendWindowStart();
+		var end = settings.getSendWindowEnd();
+		if (start.isBefore(end)) {
+			return !time.isBefore(start) && time.isBefore(end);
+		}
+		return !time.isBefore(start) || time.isBefore(end);
+	}
+
+	private void deliver(SmsCampaign campaign, String eventTitle, LocalDateTime scheduledTime) {
+		List<SmsCampaignRecipient> recipients = campaign.getRecipients();
+		List<CelcomSmsClient.SmsProviderMessage> messages = new ArrayList<>();
+		Map<String, SmsCampaignRecipient> recipientsById = new HashMap<>();
+		for (SmsCampaignRecipient recipient : recipients) {
+			String message = renderMessage(campaign.getMessage(), recipient, eventTitle, scheduledTime);
+			String clientId = recipient.getId() == null
+					? "recipient-" + recipients.indexOf(recipient)
+					: recipient.getId().toString();
+			messages.add(new CelcomSmsClient.SmsProviderMessage(clientId, recipient.getMobile(), message));
+			recipientsById.put(clientId, recipient);
+			recipient.setStatus("SENDING");
+			recipient.setError(null);
+			recipient.setProviderMessageId(null);
+		}
+
+		boolean providerFailed = false;
+		for (int offset = 0; offset < messages.size(); offset += PROVIDER_BATCH_SIZE) {
+			List<CelcomSmsClient.SmsProviderMessage> batch = messages.subList(offset,
+					Math.min(offset + PROVIDER_BATCH_SIZE, messages.size()));
+			try {
+				Map<String, CelcomSmsClient.SmsProviderResult> results = celcomSmsClient.sendBulk(batch);
+				for (CelcomSmsClient.SmsProviderMessage message : batch) {
+					SmsCampaignRecipient recipient = recipientsById.get(message.clientId());
+					CelcomSmsClient.SmsProviderResult result = results.get(message.clientId());
+					if (result != null && result.accepted()) {
+						recipient.setStatus("SENT");
+						recipient.setProviderMessageId(result.messageId());
+					} else {
+						recipient.setStatus("FAILED");
+						recipient.setError(result == null ? "The SMS provider returned no recipient result."
+								: limitError(result.error()));
+						providerFailed = true;
+					}
+				}
+			} catch (SmsProviderException exception) {
+				providerFailed = true;
+				for (CelcomSmsClient.SmsProviderMessage message : batch) {
+					SmsCampaignRecipient recipient = recipientsById.get(message.clientId());
+					recipient.setStatus("FAILED");
+					recipient.setError(limitError(exception.getMessage()));
+				}
+			}
+		}
+
+		long sent = recipients.stream().filter(recipient -> "SENT".equals(recipient.getStatus())).count();
+		if (sent == recipients.size()) {
+			campaign.setStatus("COMPLETED");
+		} else if (sent > 0) {
+			campaign.setStatus("PARTIAL");
+		} else {
+			campaign.setStatus("FAILED");
+		}
+		if (providerFailed && sent == 0) {
+			campaign.setStatus("FAILED");
+		}
+	}
+
+	private void advanceSchedule(SmsCampaign campaign, ZoneId zone) {
+		if (campaign.getRecurrenceRule() == null) {
+			campaign.setNextRunAt(null);
+			return;
+		}
+		LocalDateTime next = nextOccurrence(campaign.getRecurrenceSeedAt(),
+				campaign.getRecurrenceRule(), campaign.getScheduledAt());
+		if (next == null) {
+			campaign.setNextRunAt(null);
+			return;
+		}
+		campaign.setScheduledAt(next);
+		campaign.setNextRunAt(next.atZone(zone).toInstant());
+		campaign.setStatus("SCHEDULED");
+	}
+
+	private String renderMessage(String template, SmsCampaignRecipient recipient,
+			String eventTitle, LocalDateTime scheduledTime) {
+		String rendered = template
+				.replace("[first_name]", recipient.getFirstName())
+				.replace("[last_name]", recipient.getLastName())
+				.replace("[middle_name]", recipient.getMiddleName())
+				.replace("[event_name]", eventTitle == null ? "" : eventTitle)
+				.replace("[event_date]", scheduledTime == null ? "" : scheduledTime.toLocalDate().toString());
+		return rendered;
+	}
+
+	private String normalizeRecurrenceRule(String recurrenceRule) {
+		if (recurrenceRule == null || recurrenceRule.isBlank()) {
+			return null;
+		}
+		String rule = recurrenceRule.trim();
+		if (rule.regionMatches(true, 0, "RRULE:", 0, 6)) {
+			rule = rule.substring(6).trim();
+		}
+		try {
+			Recur parsedRule = new Recur(rule);
+			if (parsedRule.getFrequency() == null || parsedRule.getCount() == 0 || parsedRule.getInterval() == 0
+					|| (parsedRule.getCount() > 0 && parsedRule.getUntil() != null)) {
+				throw new IllegalArgumentException("Invalid recurrence limits.");
+			}
+		} catch (ParseException | IllegalArgumentException exception) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+					"Choose a valid daily, weekly, or monthly recurrence.");
+		}
+		return rule;
+	}
+
+	private LocalDateTime nextOccurrence(LocalDateTime seedAt, String recurrenceRule, LocalDateTime after) {
+		if (recurrenceRule == null || recurrenceRule.isBlank()) {
+			return null;
+		}
+		try {
+			Recur recurrence = new Recur(recurrenceRule);
+			DateTime seed = toIcalDateTime(seedAt);
+			DateTime periodStart = toIcalDateTime(after.plusSeconds(1));
+			DateTime periodEnd = toIcalDateTime(after.plusYears(20));
+			var dates = recurrence.getDates(seed, periodStart, periodEnd, Value.DATE_TIME, 1);
+			if (dates.isEmpty()) {
+				return null;
+			}
+			return LocalDateTime.parse(new DateTime(dates.get(0)).toString(), ICAL_DATE_TIME_FORMAT);
+		} catch (ParseException | DateTimeException exception) {
+			throw new IllegalStateException("Could not calculate the next SMS recurrence.", exception);
+		}
+	}
+
+	private DateTime toIcalDateTime(LocalDateTime dateTime) throws ParseException {
+		return new DateTime(dateTime.format(ICAL_DATE_TIME_FORMAT));
+	}
+
+	private void setAllRecipientsFailed(SmsCampaign campaign, String error) {
+		for (SmsCampaignRecipient recipient : campaign.getRecipients()) {
+			recipient.setStatus("FAILED");
+			recipient.setError(error);
+		}
+	}
+
+	private String limitError(String error) {
+		if (error == null || error.isBlank()) {
+			return "SMS provider rejected this message.";
+		}
+		return error.length() > 255 ? error.substring(0, 255) : error;
+	}
+
+	private SmsCampaignDto toDto(SmsCampaign campaign) {
+		List<SmsCampaignRecipientDto> recipientDtos = campaign.getRecipients().stream()
+				.map(recipient -> new SmsCampaignRecipientDto(recipient.getId(),
+						concatName(recipient), recipient.getMobile(), recipient.getStatus(),
+						recipient.getProviderMessageId(), recipient.getError()))
+				.toList();
+		int sentCount = (int) campaign.getRecipients().stream()
+				.filter(recipient -> "SENT".equals(recipient.getStatus())).count();
+		int failedCount = (int) campaign.getRecipients().stream()
+				.filter(recipient -> "FAILED".equals(recipient.getStatus())).count();
+		return new SmsCampaignDto(campaign.getId(), campaign.getName(), campaign.getMessage(),
+				campaign.getType(), campaign.getStatus(), campaign.getScheduledAt(), campaign.getNextRunAt(),
+				campaign.getTimeZone(), campaign.getRecurrenceRule(), campaign.getCalendarEventId(),
+				campaign.getCalendarEventTitle(), campaign.getRecipients().size(), sentCount, failedCount,
+				campaign.getCreatedAt(), recipientDtos);
+	}
+
+	private String concatName(SmsCampaignRecipient recipient) {
+		return List.of(recipient.getFirstName(), recipient.getMiddleName(), recipient.getLastName()).stream()
+				.filter(name -> name != null && !name.isBlank())
+				.reduce((left, right) -> left + " " + right)
+				.orElse("");
+	}
+
+	private User getCurrentUser(HttpServletRequest request) {
+		return contextService.getCurrentUser(request);
+	}
+}

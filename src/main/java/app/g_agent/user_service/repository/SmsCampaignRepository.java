@@ -1,0 +1,31 @@
+package app.g_agent.user_service.repository;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.time.LocalDateTime;
+
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import app.g_agent.user_service.model.SmsCampaign;
+
+public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> {
+	List<SmsCampaign> findTop100ByOrganizationIdOrderByCreatedAtDesc(Long organizationId);
+	Optional<SmsCampaign> findByIdAndOrganizationId(Long id, Long organizationId);
+	void deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
+			Long organizationId, LocalDateTime createdAt, String status);
+
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("""
+			SELECT campaign FROM SmsCampaign campaign
+			WHERE campaign.status = 'SCHEDULED'
+				AND campaign.nextRunAt <= :now
+			ORDER BY campaign.nextRunAt
+			""")
+	List<SmsCampaign> findDueCampaigns(@Param("now") Instant now,
+			org.springframework.data.domain.Pageable pageable);
+}
