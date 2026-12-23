@@ -36,6 +36,9 @@ public class SmsCampaignRecipient {
 	@Column(name = "middle_name", length = 100)
 	private String middleName;
 
+	@Column(name = "policy_number", length = 512)
+	private String policyNumber;
+
 	@Column(nullable = false, length = 20)
 	private String mobile;
 
@@ -61,6 +64,8 @@ public class SmsCampaignRecipient {
 	public void setLastName(String lastName) { this.lastName = lastName; }
 	public String getMiddleName() { return middleName; }
 	public void setMiddleName(String middleName) { this.middleName = middleName; }
+	public String getPolicyNumber() { return policyNumber; }
+	public void setPolicyNumber(String policyNumber) { this.policyNumber = policyNumber; }
 	public String getMobile() { return mobile; }
 	public void setMobile(String mobile) { this.mobile = mobile; }
 	public String getStatus() { return status; }

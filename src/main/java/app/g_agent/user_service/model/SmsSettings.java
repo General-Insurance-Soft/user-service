@@ -1,5 +1,6 @@
 package app.g_agent.user_service.model;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 
@@ -53,6 +54,12 @@ public class SmsSettings {
 
 	@Column(name = "policy_expiry_days_before", nullable = false)
 	private int policyExpiryDaysBefore;
+
+	@Column(name = "last_birthday_reminder_date")
+	private LocalDate lastBirthdayReminderDate;
+
+	@Column(name = "last_policy_expiry_reminder_date")
+	private LocalDate lastPolicyExpiryReminderDate;
 
 	@Column(name = "low_credit_alerts_enabled", nullable = false)
 	private boolean lowCreditAlertsEnabled;
@@ -158,6 +165,22 @@ public class SmsSettings {
 
 	public void setPolicyExpiryDaysBefore(int policyExpiryDaysBefore) {
 		this.policyExpiryDaysBefore = policyExpiryDaysBefore;
+	}
+
+	public LocalDate getLastBirthdayReminderDate() {
+		return lastBirthdayReminderDate;
+	}
+
+	public void setLastBirthdayReminderDate(LocalDate lastBirthdayReminderDate) {
+		this.lastBirthdayReminderDate = lastBirthdayReminderDate;
+	}
+
+	public LocalDate getLastPolicyExpiryReminderDate() {
+		return lastPolicyExpiryReminderDate;
+	}
+
+	public void setLastPolicyExpiryReminderDate(LocalDate lastPolicyExpiryReminderDate) {
+		this.lastPolicyExpiryReminderDate = lastPolicyExpiryReminderDate;
 	}
 
 	public boolean isLowCreditAlertsEnabled() {

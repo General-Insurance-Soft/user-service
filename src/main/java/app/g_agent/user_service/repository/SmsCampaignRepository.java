@@ -16,6 +16,7 @@ import app.g_agent.user_service.model.SmsCampaign;
 public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> {
 	List<SmsCampaign> findTop100ByOrganizationIdOrderByCreatedAtDesc(Long organizationId);
 	Optional<SmsCampaign> findByIdAndOrganizationId(Long id, Long organizationId);
+	boolean existsByOrganizationIdAndNameAndType(Long organizationId, String name, String type);
 	void deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
 			Long organizationId, LocalDateTime createdAt, String status);
 

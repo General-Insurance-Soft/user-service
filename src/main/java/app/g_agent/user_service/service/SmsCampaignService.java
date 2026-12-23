@@ -14,6 +14,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -21,11 +23,21 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import feign.FeignException;
 
+import app.g_agent.user_service.client.ContactReminderClient;
+import app.g_agent.user_service.client.PolicyReminderClient;
+import app.g_agent.user_service.dto.ContactReminderDto;
+import app.g_agent.user_service.dto.ContactReminderListDto;
+import app.g_agent.user_service.dto.ContactReminderPageDto;
+import app.g_agent.user_service.dto.PolicyExpiryReminderDto;
 import app.g_agent.user_service.dto.SmsCampaignDto;
 import app.g_agent.user_service.dto.SmsCampaignRecipientDto;
 import app.g_agent.user_service.dto.SmsCampaignRequest;
@@ -38,6 +50,7 @@ import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.CalendarEventRepository;
 import app.g_agent.user_service.repository.SmsCampaignRepository;
 import app.g_agent.user_service.repository.SmsSettingsRepository;
+import app.g_agent.user_service.repository.UserRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import net.fortuna.ical4j.model.DateTime;
 import net.fortuna.ical4j.model.Recur;
@@ -46,9 +59,14 @@ import net.fortuna.ical4j.model.parameter.Value;
 @Service
 public class SmsCampaignService {
 
+	private static final Logger logger = LoggerFactory.getLogger(SmsCampaignService.class);
 	private static final int MAX_RECIPIENTS = 500;
 	private static final int PROVIDER_BATCH_SIZE = 100;
+	private static final int REMINDER_CONTACT_PAGE_SIZE = 500;
 	private static final String DEFAULT_TIME_ZONE = "Africa/Nairobi";
+	private static final String AUTOMATED_CAMPAIGN_TYPE = "AUTOMATED";
+	private static final String BIRTHDAY_MESSAGE = "Happy birthday, [first_name]! Wishing you a wonderful day. Thank you for choosing us as your insurance partner.";
+	private static final String POLICY_EXPIRY_MESSAGE = "Hello [first_name], your policy [policy_number] expires on [event_date]. Please contact us to discuss renewal.";
 	private static final DateTimeFormatter ICAL_DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
 	private static final Pattern MOBILE_PATTERN = Pattern.compile("^\\+?[1-9][0-9]{7,14}$");
 
@@ -57,17 +75,29 @@ public class SmsCampaignService {
 	private final CalendarEventRepository eventRepository;
 	private final CelcomSmsClient celcomSmsClient;
 	private final ContextService contextService;
+	private final UserRepository userRepository;
+	private final JwtService jwtService;
+	private final ContactReminderClient contactReminderClient;
+	private final PolicyReminderClient policyReminderClient;
 
 	public SmsCampaignService(SmsCampaignRepository campaignRepository,
 			SmsSettingsRepository settingsRepository,
 			CalendarEventRepository eventRepository,
 			CelcomSmsClient celcomSmsClient,
-			ContextService contextService) {
+			ContextService contextService,
+			UserRepository userRepository,
+			JwtService jwtService,
+			ContactReminderClient contactReminderClient,
+			PolicyReminderClient policyReminderClient) {
 		this.campaignRepository = campaignRepository;
 		this.settingsRepository = settingsRepository;
 		this.eventRepository = eventRepository;
 		this.celcomSmsClient = celcomSmsClient;
 		this.contextService = contextService;
+		this.userRepository = userRepository;
+		this.jwtService = jwtService;
+		this.contactReminderClient = contactReminderClient;
+		this.policyReminderClient = policyReminderClient;
 	}
 
 	@Transactional(readOnly = true)
@@ -213,6 +243,260 @@ public class SmsCampaignService {
 						settings.getOrganizationId(), LocalDateTime.now().minusDays(retentionDays), "SCHEDULED");
 			}
 		}
+	}
+
+	@Scheduled(cron = "0 5 * * * *")
+	@Transactional(isolation = Isolation.READ_COMMITTED)
+	public void dispatchAutomatedReminders() {
+		for (SmsSettings candidate : settingsRepository.findAll()) {
+			SmsSettings settings = settingsRepository
+					.findByOrganizationIdForUpdate(candidate.getOrganizationId())
+					.orElse(null);
+			if (settings == null || !settings.isEnabled()
+					|| (!settings.isBirthdayMessagesEnabled() && !settings.isPolicyExpiryRemindersEnabled())) {
+				continue;
+			}
+
+			ZoneId zone;
+			try {
+				zone = ZoneId.of(settings.getTimeZone());
+			} catch (DateTimeException exception) {
+				logger.error("Skipping SMS reminders for organization {} because its time zone is invalid.",
+						settings.getOrganizationId(), exception);
+				continue;
+			}
+			ZonedDateTime now = ZonedDateTime.now(zone);
+			LocalDate today = now.toLocalDate();
+			boolean sendBirthday = settings.isBirthdayMessagesEnabled()
+					&& !today.equals(settings.getLastBirthdayReminderDate());
+			boolean sendExpiry = settings.isPolicyExpiryRemindersEnabled()
+					&& settings.getPolicyExpiryDaysBefore() >= 1
+					&& !today.equals(settings.getLastPolicyExpiryReminderDate());
+			if (settings.isPolicyExpiryRemindersEnabled() && settings.getPolicyExpiryDaysBefore() < 1) {
+				logger.error("Skipping policy expiry reminders for organization {} because the lead time is invalid.",
+						settings.getOrganizationId());
+			}
+			if (!sendBirthday && !sendExpiry) {
+				continue;
+			}
+
+			List<User> organizationUsers = userRepository.findByOrganizationId(settings.getOrganizationId())
+					.orElse(List.of());
+			if (organizationUsers.isEmpty()) {
+				logger.warn("Skipping SMS reminders for organization {} because it has no user to authorize service calls.",
+						settings.getOrganizationId());
+				continue;
+			}
+			User automationUser = organizationUsers.get(0);
+			String authorization = "Bearer " + jwtService.getTokenUserResponse(automationUser)
+					.getJwtToken().getToken();
+
+			Map<Long, ContactReminderDto> contactsById = new LinkedHashMap<>();
+			if (sendBirthday) {
+				try {
+					contactsById = fetchOrganizationContacts(authorization);
+					List<SmsCampaignRecipient> birthdayRecipients = contactsById.values().stream()
+							.filter(contact -> contact.dateOfBirth() != null
+									&& contact.dateOfBirth().getMonth() == today.getMonth()
+									&& contact.dateOfBirth().getDayOfMonth() == today.getDayOfMonth())
+							.map(this::toReminderRecipient)
+							.filter(java.util.Objects::nonNull)
+							.collect(java.util.stream.Collectors.toMap(
+									SmsCampaignRecipient::getMobile,
+									recipient -> recipient,
+									(first, duplicate) -> first,
+									LinkedHashMap::new))
+							.values().stream().toList();
+					createAndSendAutomatedCampaign(
+							automationUser, settings, birthdayCampaignName(today),
+							BIRTHDAY_MESSAGE, birthdayRecipients, today);
+					settings.setLastBirthdayReminderDate(today);
+				} catch (FeignException exception) {
+					logger.error("Unable to fetch birthday contacts for organization {}.",
+							settings.getOrganizationId(), exception);
+				}
+			}
+
+			if (sendExpiry) {
+				try {
+					LocalDate expiryDate = today.plusDays(settings.getPolicyExpiryDaysBefore());
+					List<PolicyExpiryReminderDto> expiringPolicies = policyReminderClient
+							.getPoliciesExpiringOn(authorization, expiryDate);
+					if (contactsById.isEmpty() && !expiringPolicies.isEmpty()) {
+						contactsById = fetchContactsByIds(authorization, expiringPolicies);
+					}
+					List<SmsCampaignRecipient> expiryRecipients = buildExpiryRecipients(
+							expiringPolicies, contactsById);
+					createAndSendAutomatedCampaign(
+							automationUser, settings, policyExpiryCampaignName(today),
+							POLICY_EXPIRY_MESSAGE, expiryRecipients, expiryDate);
+					settings.setLastPolicyExpiryReminderDate(today);
+				} catch (FeignException exception) {
+					logger.error("Unable to fetch expiring policies for SMS reminders in organization {}.",
+							settings.getOrganizationId(), exception);
+				}
+			}
+			settingsRepository.save(settings);
+		}
+	}
+
+	private Map<Long, ContactReminderDto> fetchOrganizationContacts(String authorization) {
+		Map<Long, ContactReminderDto> contacts = new LinkedHashMap<>();
+		ContactReminderPageDto firstPage = contactReminderClient.getContacts(
+				authorization, 0, REMINDER_CONTACT_PAGE_SIZE);
+		if (firstPage == null || firstPage.contacts() == null) {
+			throw new IllegalStateException("The contact service returned an invalid contact page.");
+		}
+		addContacts(contacts, firstPage.contacts());
+		for (int page = 1; page < firstPage.totalPages(); page++) {
+			ContactReminderPageDto nextPage = contactReminderClient.getContacts(
+					authorization, page, REMINDER_CONTACT_PAGE_SIZE);
+			if (nextPage == null || nextPage.contacts() == null) {
+				throw new IllegalStateException("The contact service returned an invalid contact page.");
+			}
+			addContacts(contacts, nextPage.contacts());
+		}
+		return contacts;
+	}
+
+	private Map<Long, ContactReminderDto> fetchContactsByIds(
+			String authorization,
+			List<PolicyExpiryReminderDto> policies) {
+		List<Long> contactIds = policies.stream()
+				.map(PolicyExpiryReminderDto::contactId)
+				.filter(java.util.Objects::nonNull)
+				.distinct()
+				.toList();
+		Map<Long, ContactReminderDto> contacts = new LinkedHashMap<>();
+		for (int offset = 0; offset < contactIds.size(); offset += 100) {
+			String ids = contactIds.subList(offset, Math.min(offset + 100, contactIds.size())).stream()
+					.map(String::valueOf)
+					.collect(java.util.stream.Collectors.joining(","));
+			ContactReminderListDto response = contactReminderClient.getContactsByIds(authorization, ids);
+			if (response == null) {
+				throw new IllegalStateException("The contact service returned an invalid contact list.");
+			}
+			if (response.contacts() != null) {
+				addContacts(contacts, response.contacts());
+			}
+		}
+		return contacts;
+	}
+
+	private void addContacts(Map<Long, ContactReminderDto> contacts, List<ContactReminderDto> page) {
+		for (ContactReminderDto contact : page) {
+			if (contact != null && contact.id() != null) {
+				contacts.put(contact.id(), contact);
+			}
+		}
+	}
+
+	private List<SmsCampaignRecipient> buildExpiryRecipients(
+			List<PolicyExpiryReminderDto> policies,
+			Map<Long, ContactReminderDto> contactsById) {
+		Map<String, SmsCampaignRecipient> recipientsByMobile = new LinkedHashMap<>();
+		Map<String, Set<String>> policyNumbersByMobile = new HashMap<>();
+		for (PolicyExpiryReminderDto policy : policies) {
+			ContactReminderDto contact = policy.contactId() == null ? null : contactsById.get(policy.contactId());
+			if (contact == null) {
+				continue;
+			}
+			SmsCampaignRecipient recipient = toReminderRecipient(contact);
+			if (recipient == null) {
+				continue;
+			}
+			SmsCampaignRecipient existing = recipientsByMobile.putIfAbsent(recipient.getMobile(), recipient);
+			if (existing != null) {
+				recipient = existing;
+			}
+			if (policy.policyNumber() != null && !policy.policyNumber().isBlank()) {
+				policyNumbersByMobile.computeIfAbsent(recipient.getMobile(), ignored -> new LinkedHashSet<>())
+						.add(policy.policyNumber().trim());
+			}
+		}
+		policyNumbersByMobile.forEach((mobile, policyNumbers) -> {
+			SmsCampaignRecipient recipient = recipientsByMobile.get(mobile);
+			recipient.setPolicyNumber(String.join(", ", policyNumbers));
+		});
+		return List.copyOf(recipientsByMobile.values());
+	}
+
+	private SmsCampaignRecipient toReminderRecipient(ContactReminderDto contact) {
+		if (contact.phone() == null || contact.phone().isBlank()) {
+			return null;
+		}
+		try {
+			SmsCampaignRecipient recipient = new SmsCampaignRecipient();
+			recipient.setFirstName(normalizeName(contact.firstName()));
+			recipient.setMiddleName(normalizeName(contact.secondName()));
+			recipient.setLastName(normalizeName(contact.lastName()));
+			recipient.setMobile(normalizeMobile(contact.phone()));
+			recipient.setStatus("PENDING");
+			return recipient;
+		} catch (ResponseStatusException exception) {
+			logger.warn("Skipping automated SMS recipient with invalid phone number for contact {}.", contact.id());
+			return null;
+		}
+	}
+
+	private void createAndSendAutomatedCampaign(
+			User user,
+			SmsSettings settings,
+			String name,
+			String message,
+			List<SmsCampaignRecipient> recipients,
+			LocalDate eventDate) {
+		if (recipients.isEmpty()
+				|| campaignRepository.existsByOrganizationIdAndNameAndType(
+						settings.getOrganizationId(), name, AUTOMATED_CAMPAIGN_TYPE)) {
+			return;
+		}
+		SmsCampaign campaign = new SmsCampaign();
+		campaign.setOrganizationId(settings.getOrganizationId());
+		campaign.setName(name);
+		campaign.setMessage(message);
+		campaign.setType(AUTOMATED_CAMPAIGN_TYPE);
+		campaign.setTimeZone(settings.getTimeZone());
+		ZonedDateTime now = ZonedDateTime.now(ZoneId.of(settings.getTimeZone()));
+		ZonedDateTime sendAt = nextAllowedSendTime(settings, now);
+		if (sendAt == null) {
+			logger.error("Could not find an allowed SMS sending time for organization {} within the next week.",
+					settings.getOrganizationId());
+			return;
+		}
+		campaign.setScheduledAt(sendAt.toLocalDateTime());
+		campaign.setCreatedBy(user.getId());
+		campaign.setUpdatedBy(user.getId());
+		recipients.forEach(campaign::addRecipient);
+		if (isWithinSendPolicy(settings, now)) {
+			campaign.setStatus("SENDING");
+			campaignRepository.save(campaign);
+			deliver(campaign, null, eventDate.atStartOfDay());
+			campaignRepository.save(campaign);
+		} else {
+			campaign.setStatus("SCHEDULED");
+			campaign.setNextRunAt(sendAt.toInstant());
+			campaignRepository.save(campaign);
+		}
+	}
+
+	private ZonedDateTime nextAllowedSendTime(SmsSettings settings, ZonedDateTime from) {
+		ZonedDateTime candidate = from.withSecond(0).withNano(0);
+		for (int minute = 0; minute <= 7 * 24 * 60; minute++) {
+			if (isWithinSendPolicy(settings, candidate)) {
+				return candidate;
+			}
+			candidate = candidate.plusMinutes(1);
+		}
+		return null;
+	}
+
+	private String birthdayCampaignName(LocalDate today) {
+		return "Birthday reminders " + today;
+	}
+
+	private String policyExpiryCampaignName(LocalDate today) {
+		return "Policy expiry reminders " + today;
 	}
 
 	private SmsCampaign createCampaign(User user, SmsCampaignRequest input, String type) {
@@ -438,6 +722,7 @@ public class SmsCampaignService {
 				.replace("[first_name]", recipient.getFirstName())
 				.replace("[last_name]", recipient.getLastName())
 				.replace("[middle_name]", recipient.getMiddleName())
+				.replace("[policy_number]", recipient.getPolicyNumber() == null ? "" : recipient.getPolicyNumber())
 				.replace("[event_name]", eventTitle == null ? "" : eventTitle)
 				.replace("[event_date]", scheduledTime == null ? "" : scheduledTime.toLocalDate().toString());
 		return rendered;

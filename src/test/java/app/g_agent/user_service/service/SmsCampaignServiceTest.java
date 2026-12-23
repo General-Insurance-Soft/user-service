@@ -28,6 +28,14 @@ import org.springframework.web.server.ResponseStatusException;
 
 import app.g_agent.user_service.dto.SmsCampaignRequest;
 import app.g_agent.user_service.dto.SmsRecipientRequest;
+import app.g_agent.user_service.dto.ContactReminderDto;
+import app.g_agent.user_service.dto.ContactReminderListDto;
+import app.g_agent.user_service.dto.ContactReminderPageDto;
+import app.g_agent.user_service.dto.PolicyExpiryReminderDto;
+import app.g_agent.user_service.dto.Token;
+import app.g_agent.user_service.dto.UserTokenResponse;
+import app.g_agent.user_service.client.ContactReminderClient;
+import app.g_agent.user_service.client.PolicyReminderClient;
 import app.g_agent.user_service.model.BusinessCalendar;
 import app.g_agent.user_service.model.CalendarEvent;
 import app.g_agent.user_service.model.Organization;
@@ -37,6 +45,7 @@ import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.CalendarEventRepository;
 import app.g_agent.user_service.repository.SmsCampaignRepository;
 import app.g_agent.user_service.repository.SmsSettingsRepository;
+import app.g_agent.user_service.repository.UserRepository;
 import jakarta.servlet.http.HttpServletRequest;
 
 @ExtendWith(MockitoExtension.class)
@@ -53,16 +62,27 @@ class SmsCampaignServiceTest {
 	@Mock
 	private ContextService contextService;
 	@Mock
+	private UserRepository userRepository;
+	@Mock
+	private JwtService jwtService;
+	@Mock
+	private ContactReminderClient contactReminderClient;
+	@Mock
+	private PolicyReminderClient policyReminderClient;
+	@Mock
 	private HttpServletRequest servletRequest;
 
 	private SmsCampaignService service;
 	private SmsSettings settings;
+	private User user;
 
 	@BeforeEach
 	void setUp() {
 		service = new SmsCampaignService(campaignRepository, settingsRepository, eventRepository,
-				celcomSmsClient, contextService);
+				celcomSmsClient, contextService, userRepository, jwtService,
+				contactReminderClient, policyReminderClient);
 		settings = new SmsSettings();
+		settings.setOrganizationId(7L);
 		settings.setEnabled(true);
 		settings.setTimeZone("UTC");
 		settings.setSendWindowStart(LocalTime.MIN);
@@ -72,12 +92,72 @@ class SmsCampaignServiceTest {
 
 		Organization organization = new Organization();
 		organization.setId(7L);
-		User user = new User();
+		user = new User();
 		user.setId(5L);
 		user.setEmail("crm-test@example.test");
 		user.setOrganization(organization);
-		when(contextService.getCurrentUser(servletRequest)).thenReturn(user);
+		lenient().when(contextService.getCurrentUser(servletRequest)).thenReturn(user);
 		lenient().when(settingsRepository.findByOrganizationIdOrderById(7L)).thenReturn(List.of(settings));
+	}
+
+	@Test
+	void sendsBirthdayReminderToContactsWhoseBirthdayIsToday() {
+		settings.setBirthdayMessagesEnabled(true);
+		when(settingsRepository.findAll()).thenReturn(List.of(settings));
+		when(settingsRepository.findByOrganizationIdForUpdate(7L)).thenReturn(Optional.of(settings));
+		when(userRepository.findByOrganizationId(7L)).thenReturn(Optional.of(List.of(user)));
+		when(jwtService.getTokenUserResponse(user)).thenReturn(tokenResponse("internal-token"));
+		when(contactReminderClient.getContacts("Bearer internal-token", 0, 500))
+				.thenReturn(new ContactReminderPageDto(List.of(new ContactReminderDto(
+						21L, "Ada", "Byron", "Lovelace", "0799000111", LocalDate.now(ZoneId.of("UTC")))), 1));
+		when(campaignRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+		when(celcomSmsClient.sendBulk(any())).thenAnswer(invocation -> {
+			@SuppressWarnings("unchecked")
+			List<CelcomSmsClient.SmsProviderMessage> messages = invocation.getArgument(0);
+			assertEquals("Happy birthday, Ada! Wishing you a wonderful day. Thank you for choosing us as your insurance partner.",
+					messages.get(0).message());
+			return Map.of(messages.get(0).clientId(),
+					new CelcomSmsClient.SmsProviderResult(true, "provider-birthday", null));
+		});
+
+		service.dispatchAutomatedReminders();
+		service.dispatchAutomatedReminders();
+
+		ArgumentCaptor<SmsCampaign> campaignCaptor = ArgumentCaptor.forClass(SmsCampaign.class);
+		verify(campaignRepository, org.mockito.Mockito.times(2)).save(campaignCaptor.capture());
+		assertEquals("AUTOMATED", campaignCaptor.getAllValues().get(0).getType());
+		assertEquals("COMPLETED", campaignCaptor.getAllValues().get(1).getStatus());
+		verify(contactReminderClient, org.mockito.Mockito.times(1)).getContacts("Bearer internal-token", 0, 500);
+		verify(celcomSmsClient, org.mockito.Mockito.times(1)).sendBulk(any());
+	}
+
+	@Test
+	void sendsPolicyExpiryReminderForPoliciesEndingOnConfiguredReminderDate() {
+		settings.setPolicyExpiryRemindersEnabled(true);
+		settings.setPolicyExpiryDaysBefore(30);
+		when(settingsRepository.findAll()).thenReturn(List.of(settings));
+		when(settingsRepository.findByOrganizationIdForUpdate(7L)).thenReturn(Optional.of(settings));
+		when(userRepository.findByOrganizationId(7L)).thenReturn(Optional.of(List.of(user)));
+		when(jwtService.getTokenUserResponse(user)).thenReturn(tokenResponse("internal-token"));
+		when(contactReminderClient.getContactsByIds("Bearer internal-token", "21"))
+				.thenReturn(new ContactReminderListDto(List.of(new ContactReminderDto(
+						21L, "Ada", "Byron", "Lovelace", "0799000111", null))));
+		LocalDate expiryDate = LocalDate.now(ZoneId.of("UTC")).plusDays(30);
+		when(policyReminderClient.getPoliciesExpiringOn("Bearer internal-token", expiryDate))
+				.thenReturn(List.of(new PolicyExpiryReminderDto(15L, 21L, "POL-15", expiryDate)));
+		when(campaignRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+		when(celcomSmsClient.sendBulk(any())).thenAnswer(invocation -> {
+			@SuppressWarnings("unchecked")
+			List<CelcomSmsClient.SmsProviderMessage> messages = invocation.getArgument(0);
+			assertEquals("Hello Ada, your policy POL-15 expires on " + expiryDate
+					+ ". Please contact us to discuss renewal.", messages.get(0).message());
+			return Map.of(messages.get(0).clientId(),
+					new CelcomSmsClient.SmsProviderResult(true, "provider-expiry", null));
+		});
+
+		service.dispatchAutomatedReminders();
+
+		verify(policyReminderClient).getPoliciesExpiringOn("Bearer internal-token", expiryDate);
 	}
 
 	@Test
@@ -208,5 +288,13 @@ class SmsCampaignServiceTest {
 		assertEquals(11L, result.calendarEventId());
 		assertEquals("Weekly promotion", result.calendarEventTitle());
 		assertEquals("FREQ=WEEKLY;INTERVAL=1", result.recurrenceRule());
+	}
+
+	private UserTokenResponse tokenResponse(String value) {
+		Token token = new Token();
+		token.setToken(value);
+		UserTokenResponse response = new UserTokenResponse();
+		response.setJwtToken(token);
+		return response;
 	}
 }
