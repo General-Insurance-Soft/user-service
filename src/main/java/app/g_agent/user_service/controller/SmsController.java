@@ -88,6 +88,12 @@ public class SmsController {
 		return ResponseEntity.status(HttpStatus.CREATED).body(campaignService.schedule(request, input));
 	}
 
+	@PostMapping("/scheduler/run")
+	public Map<String, String> runScheduler(HttpServletRequest request) {
+		campaignService.runScheduler(request);
+		return Map.of("message", "SMS scheduler run completed. Check campaign history for delivery results.");
+	}
+
 	@DeleteMapping("/campaigns/{campaignId}")
 	public Map<String, String> cancelCampaign(HttpServletRequest request, @PathVariable Long campaignId) {
 		campaignService.cancel(request, campaignId);

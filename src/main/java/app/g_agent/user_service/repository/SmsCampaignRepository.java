@@ -12,13 +12,21 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import app.g_agent.user_service.model.SmsCampaign;
+import app.g_agent.user_service.model.SmsCampaignRecipient;
 
 public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> {
 	List<SmsCampaign> findTop100ByOrganizationIdOrderByCreatedAtDesc(Long organizationId);
 	Optional<SmsCampaign> findByIdAndOrganizationId(Long id, Long organizationId);
-	boolean existsByOrganizationIdAndNameAndType(Long organizationId, String name, String type);
-	void deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
-			Long organizationId, LocalDateTime createdAt, String status);
+	List<SmsCampaign> findByOrganizationIdAndNameAndType(Long organizationId, String name, String type);
+	@Query("""
+			SELECT recipient FROM SmsCampaignRecipient recipient JOIN recipient.campaign campaign
+			WHERE campaign.organizationId = :organizationId AND campaign.type = 'AUTOMATED'
+				AND recipient.reminderEventKey IN :eventKeys
+			""")
+	List<SmsCampaignRecipient> findReminderRecipientsByEventKeys(@Param("organizationId") Long organizationId,
+			@Param("eventKeys") List<String> eventKeys);
+	void deleteByOrganizationIdAndCreatedAtBeforeAndStatusNotIn(
+			Long organizationId, LocalDateTime createdAt, List<String> statuses);
 
 	@Query("""
 			SELECT COUNT(recipient) FROM SmsCampaignRecipient recipient
@@ -43,13 +51,36 @@ public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> 
 			""")
 	long countSentRecipientsByOrganization(@Param("organizationId") Long organizationId);
 
-	@Lock(LockModeType.PESSIMISTIC_WRITE)
 	@Query("""
-			SELECT campaign FROM SmsCampaign campaign
+			SELECT campaign.id FROM SmsCampaign campaign
 			WHERE campaign.status = 'SCHEDULED'
 				AND campaign.nextRunAt <= :now
 			ORDER BY campaign.nextRunAt
 			""")
-	List<SmsCampaign> findDueCampaigns(@Param("now") Instant now,
-			org.springframework.data.domain.Pageable pageable);
+	List<Long> findDueCampaignIds(@Param("now") Instant now);
+
+	@Query("""
+			SELECT campaign.id FROM SmsCampaign campaign
+			WHERE campaign.organizationId = :organizationId
+				AND campaign.status = 'SCHEDULED'
+				AND campaign.nextRunAt <= :now
+			ORDER BY campaign.nextRunAt
+			""")
+	List<Long> findDueCampaignIdsForOrganization(@Param("organizationId") Long organizationId,
+			@Param("now") Instant now);
+
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("SELECT campaign FROM SmsCampaign campaign WHERE campaign.id = :id")
+	Optional<SmsCampaign> findByIdForUpdate(@Param("id") Long id);
+
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("""
+			SELECT campaign FROM SmsCampaign campaign
+			WHERE campaign.organizationId = :organizationId
+				AND campaign.type = 'SCHEDULED'
+				AND campaign.status IN ('FAILED', 'PARTIAL', 'SCHEDULED')
+				AND EXISTS (SELECT recipient.id FROM SmsCampaignRecipient recipient
+					WHERE recipient.campaign = campaign AND recipient.providerRejected = true)
+			""")
+	List<SmsCampaign> findScheduledWithRejectedRecipientsForUpdate(@Param("organizationId") Long organizationId);
 }

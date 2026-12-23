@@ -15,16 +15,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -81,6 +82,7 @@ public class SmsCampaignService {
 	private final ContactReminderClient contactReminderClient;
 	private final PolicyReminderClient policyReminderClient;
 	private final SmsTemplateRepository templateRepository;
+	private final TransactionTemplate transactions;
 
 	public SmsCampaignService(SmsCampaignRepository campaignRepository,
 			SmsSettingsRepository settingsRepository,
@@ -91,7 +93,8 @@ public class SmsCampaignService {
 			JwtService jwtService,
 			ContactReminderClient contactReminderClient,
 			PolicyReminderClient policyReminderClient,
-			SmsTemplateRepository templateRepository) {
+			SmsTemplateRepository templateRepository,
+			PlatformTransactionManager transactionManager) {
 		this.campaignRepository = campaignRepository;
 		this.settingsRepository = settingsRepository;
 		this.eventRepository = eventRepository;
@@ -102,6 +105,8 @@ public class SmsCampaignService {
 		this.contactReminderClient = contactReminderClient;
 		this.policyReminderClient = policyReminderClient;
 		this.templateRepository = templateRepository;
+		this.transactions = new TransactionTemplate(transactionManager);
+		this.transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 	}
 
 	@Transactional(readOnly = true)
@@ -190,23 +195,51 @@ public class SmsCampaignService {
 	}
 
 	@Scheduled(fixedDelayString = "${sms.scheduler.delay-ms:60000}")
-	@Transactional
 	public void dispatchDueCampaigns() {
-		List<SmsCampaign> dueCampaigns = campaignRepository.findDueCampaigns(Instant.now(), PageRequest.of(0, 20));
-		for (SmsCampaign campaign : dueCampaigns) {
+		List<Long> ids = transactions.execute(status -> campaignRepository.findDueCampaignIds(Instant.now()));
+		processDueCampaigns(ids, false);
+	}
+
+	private void processDueCampaigns(List<Long> campaignIds, boolean manual) {
+		for (Long campaignId : campaignIds) {
+			try {
+				Boolean claimed = transactions.execute(status -> claimDueCampaign(campaignId));
+				if (Boolean.TRUE.equals(claimed)) {
+					transactions.executeWithoutResult(status -> {
+						SmsCampaign campaign = campaignRepository.findByIdForUpdate(campaignId)
+								.orElseThrow(() -> new IllegalStateException("Claimed SMS campaign no longer exists."));
+						deliver(campaign, campaign.getCalendarEventTitle(), campaign.getScheduledAt());
+						advanceSchedule(campaign, ZoneId.of(campaign.getTimeZone()));
+					});
+				}
+			} catch (RuntimeException exception) {
+				logger.error("Unable to process scheduled SMS campaign {}. A claimed campaign requires review.",
+						campaignId, exception);
+				if (manual) {
+					throw exception;
+				}
+			}
+		}
+	}
+
+	private boolean claimDueCampaign(Long campaignId) {
+			SmsCampaign campaign = campaignRepository.findByIdForUpdate(campaignId).orElse(null);
+			if (campaign == null || !"SCHEDULED".equals(campaign.getStatus())
+					|| campaign.getNextRunAt() == null || campaign.getNextRunAt().isAfter(Instant.now())) {
+				return false;
+			}
 			SmsSettings settings = getSettingsOrDefault(campaign.getOrganizationId());
 			if (!settings.isEnabled()) {
-				continue;
+				return false;
 			}
 
-			ZoneId zone;
 			try {
-				zone = ZoneId.of(campaign.getTimeZone());
+				ZoneId.of(campaign.getTimeZone());
 			} catch (DateTimeException exception) {
 				campaign.setStatus("FAILED");
 				campaign.setNextRunAt(null);
 				setAllRecipientsFailed(campaign, "The campaign time zone is invalid.");
-				continue;
+				return false;
 			}
 			ZoneId policyZone;
 			try {
@@ -215,10 +248,10 @@ public class SmsCampaignService {
 				campaign.setStatus("FAILED");
 				campaign.setNextRunAt(null);
 				setAllRecipientsFailed(campaign, "The SMS settings time zone is invalid.");
-				continue;
+				return false;
 			}
 			if (!isWithinSendPolicy(settings, ZonedDateTime.now(policyZone))) {
-				continue;
+				return false;
 			}
 
 			if (campaign.getCalendarEventId() != null) {
@@ -227,14 +260,14 @@ public class SmsCampaignService {
 				if (event == null) {
 					campaign.setStatus("CANCELLED");
 					campaign.setNextRunAt(null);
-					continue;
+					return false;
 				}
 				campaign.setCalendarEventTitle(event.getTitle());
 			}
 
-			deliver(campaign, campaign.getCalendarEventTitle(), campaign.getScheduledAt());
-			advanceSchedule(campaign, zone);
-		}
+			campaign.setStatus("SENDING");
+			campaign.setLastAttemptScheduledAt(campaign.getScheduledAt());
+			return true;
 	}
 
 	@Scheduled(cron = "0 0 3 * * *")
@@ -243,8 +276,9 @@ public class SmsCampaignService {
 		for (SmsSettings settings : settingsRepository.findAll()) {
 			Integer retentionDays = settings.getRetentionDays();
 			if (retentionDays != null && retentionDays > 0) {
-				campaignRepository.deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
-						settings.getOrganizationId(), LocalDateTime.now().minusDays(retentionDays), "SCHEDULED");
+				campaignRepository.deleteByOrganizationIdAndCreatedAtBeforeAndStatusNotIn(
+						settings.getOrganizationId(), LocalDateTime.now().minusDays(retentionDays),
+						List.of("SCHEDULED", "SENDING"));
 			}
 		}
 	}
@@ -256,27 +290,95 @@ public class SmsCampaignService {
 			SmsSettings settings = settingsRepository
 					.findByOrganizationIdForUpdate(candidate.getOrganizationId())
 					.orElse(null);
-			if (settings == null || !settings.isEnabled()
-					|| (!settings.isBirthdayMessagesEnabled() && !settings.isPolicyExpiryRemindersEnabled())) {
+			if (settings != null) {
+				processAutomatedReminders(settings, null, false);
+			}
+		}
+	}
+
+	public void runScheduler(HttpServletRequest request) {
+		User user = getCurrentUser(request);
+		Long organizationId = user.getOrganization().getId();
+		transactions.executeWithoutResult(status -> prepareManualReminders(user));
+		List<Long> ids = transactions.execute(status ->
+				campaignRepository.findDueCampaignIdsForOrganization(organizationId, Instant.now()));
+		processDueCampaigns(ids, true);
+	}
+
+	private void prepareManualReminders(User user) {
+		Long organizationId = user.getOrganization().getId();
+		SmsSettings settings = settingsRepository.findByOrganizationIdForUpdate(organizationId).orElse(null);
+		if (settings != null && !settings.isEnabled()) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "SMS delivery is turned off for this organization.");
+		}
+		if (settings != null) {
+			processAutomatedReminders(settings, user, true);
+		}
+		queueRejectedScheduledRecipients(user);
+	}
+
+	private void queueRejectedScheduledRecipients(User user) {
+		for (SmsCampaign original : campaignRepository
+				.findScheduledWithRejectedRecipientsForUpdate(user.getOrganization().getId())) {
+			List<SmsCampaignRecipient> rejected = original.getRecipients().stream()
+					.filter(recipient -> Boolean.TRUE.equals(recipient.getProviderRejected())).toList();
+			if (rejected.isEmpty()) {
 				continue;
 			}
+			SmsCampaign retry = new SmsCampaign();
+			retry.setOrganizationId(original.getOrganizationId());
+			retry.setName(original.getName());
+			retry.setMessage(original.getMessage());
+			retry.setType("SCHEDULED");
+			retry.setStatus("SCHEDULED");
+			retry.setTimeZone(original.getTimeZone());
+			retry.setScheduledAt(original.getLastAttemptScheduledAt());
+			retry.setCalendarEventTitle(original.getCalendarEventTitle());
+			retry.setNextRunAt(Instant.now());
+			retry.setCreatedBy(user.getId());
+			retry.setUpdatedBy(user.getId());
+			for (SmsCampaignRecipient previous : rejected) {
+				SmsCampaignRecipient recipient = new SmsCampaignRecipient();
+				recipient.setFirstName(previous.getFirstName());
+				recipient.setMiddleName(previous.getMiddleName());
+				recipient.setLastName(previous.getLastName());
+				recipient.setMobile(previous.getMobile());
+				recipient.setPolicyNumber(previous.getPolicyNumber());
+				recipient.setStatus("PENDING");
+				retry.addRecipient(recipient);
+				previous.setProviderRejected(false);
+			}
+			campaignRepository.save(retry);
+		}
+	}
 
+	private void processAutomatedReminders(SmsSettings settings, User requestingUser, boolean manual) {
+			if (!settings.isEnabled()
+					|| (!settings.isBirthdayMessagesEnabled() && !settings.isPolicyExpiryRemindersEnabled())) {
+				return;
+			}
 			ZoneId zone;
 			try {
 				zone = ZoneId.of(settings.getTimeZone());
 			} catch (DateTimeException exception) {
+				if (manual) {
+					throw new ResponseStatusException(HttpStatus.CONFLICT, "The SMS settings time zone is invalid.", exception);
+				}
 				logger.error("Skipping SMS reminders for organization {} because its time zone is invalid.",
 						settings.getOrganizationId(), exception);
-				continue;
+				return;
 			}
 			ZonedDateTime now = ZonedDateTime.now(zone);
 			LocalDate today = now.toLocalDate();
 			boolean sendBirthday = settings.isBirthdayMessagesEnabled()
-					&& !today.equals(settings.getLastBirthdayReminderDate());
+					&& (manual || !today.equals(settings.getLastBirthdayReminderDate()));
 			boolean sendExpiry = settings.isPolicyExpiryRemindersEnabled()
 					&& settings.getPolicyExpiryDaysBefore() >= 1
-					&& !today.equals(settings.getLastPolicyExpiryReminderDate());
+					&& (manual || !today.equals(settings.getLastPolicyExpiryReminderDate()));
 			if (settings.isPolicyExpiryRemindersEnabled() && settings.getPolicyExpiryDaysBefore() < 1) {
+				if (manual) {
+					throw new ResponseStatusException(HttpStatus.CONFLICT, "The policy expiry reminder lead time is invalid.");
+				}
 				logger.error("Skipping policy expiry reminders for organization {} because the lead time is invalid.",
 						settings.getOrganizationId());
 			}
@@ -288,18 +390,25 @@ public class SmsCampaignService {
 					: null;
 			sendBirthday = sendBirthday && birthdayMessage != null;
 			sendExpiry = sendExpiry && expiryMessage != null;
+			if (manual && ((settings.isBirthdayMessagesEnabled() && birthdayMessage == null)
+					|| (settings.isPolicyExpiryRemindersEnabled() && expiryMessage == null))) {
+				throw new ResponseStatusException(HttpStatus.CONFLICT, "A configured SMS reminder template is unavailable.");
+			}
 			if (!sendBirthday && !sendExpiry) {
-				continue;
+				return;
 			}
 
-			List<User> organizationUsers = userRepository.findByOrganizationId(settings.getOrganizationId())
-					.orElse(List.of());
-			if (organizationUsers.isEmpty()) {
-				logger.warn("Skipping SMS reminders for organization {} because it has no user to authorize service calls.",
-						settings.getOrganizationId());
-				continue;
+			User automationUser = requestingUser;
+			if (automationUser == null) {
+				List<User> organizationUsers = userRepository.findByOrganizationId(settings.getOrganizationId())
+						.orElse(List.of());
+				if (organizationUsers.isEmpty()) {
+					logger.warn("Skipping SMS reminders for organization {} because it has no user to authorize service calls.",
+							settings.getOrganizationId());
+					return;
+				}
+				automationUser = organizationUsers.get(0);
 			}
-			User automationUser = organizationUsers.get(0);
 			String authorization = "Bearer " + jwtService.getTokenUserResponse(automationUser)
 					.getJwtToken().getToken();
 
@@ -311,19 +420,19 @@ public class SmsCampaignService {
 							.filter(contact -> contact.dateOfBirth() != null
 									&& contact.dateOfBirth().getMonth() == today.getMonth()
 									&& contact.dateOfBirth().getDayOfMonth() == today.getDayOfMonth())
-							.map(this::toReminderRecipient)
+							.map(contact -> toBirthdayRecipient(contact, today))
 							.filter(java.util.Objects::nonNull)
-							.collect(java.util.stream.Collectors.toMap(
-									SmsCampaignRecipient::getMobile,
-									recipient -> recipient,
-									(first, duplicate) -> first,
-									LinkedHashMap::new))
-							.values().stream().toList();
-					createAndSendAutomatedCampaign(
+							.toList();
+					boolean processed = createAutomatedCampaign(
 							automationUser, settings, birthdayCampaignName(today),
-							birthdayMessage, birthdayRecipients, today);
-					settings.setLastBirthdayReminderDate(today);
+							birthdayMessage, birthdayRecipients, today, manual);
+					if (processed) {
+						settings.setLastBirthdayReminderDate(today);
+					}
 				} catch (FeignException exception) {
+					if (manual) {
+						throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Unable to fetch birthday contacts.", exception);
+					}
 					logger.error("Unable to fetch birthday contacts for organization {}.",
 							settings.getOrganizationId(), exception);
 				}
@@ -339,17 +448,21 @@ public class SmsCampaignService {
 					}
 					List<SmsCampaignRecipient> expiryRecipients = buildExpiryRecipients(
 							expiringPolicies, contactsById);
-					createAndSendAutomatedCampaign(
+					boolean processed = createAutomatedCampaign(
 							automationUser, settings, policyExpiryCampaignName(today),
-							expiryMessage, expiryRecipients, expiryDate);
-					settings.setLastPolicyExpiryReminderDate(today);
+							expiryMessage, expiryRecipients, expiryDate, manual);
+					if (processed) {
+						settings.setLastPolicyExpiryReminderDate(today);
+					}
 				} catch (FeignException exception) {
+					if (manual) {
+						throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Unable to fetch expiring policies.", exception);
+					}
 					logger.error("Unable to fetch expiring policies for SMS reminders in organization {}.",
 							settings.getOrganizationId(), exception);
 				}
 			}
 			settingsRepository.save(settings);
-		}
 	}
 
 	private String reminderMessage(Long templateId, Long organizationId, String defaultMessage) {
@@ -418,31 +531,31 @@ public class SmsCampaignService {
 	private List<SmsCampaignRecipient> buildExpiryRecipients(
 			List<PolicyExpiryReminderDto> policies,
 			Map<Long, ContactReminderDto> contactsById) {
-		Map<String, SmsCampaignRecipient> recipientsByMobile = new LinkedHashMap<>();
-		Map<String, Set<String>> policyNumbersByMobile = new HashMap<>();
+		List<SmsCampaignRecipient> recipients = new ArrayList<>();
 		for (PolicyExpiryReminderDto policy : policies) {
 			ContactReminderDto contact = policy.contactId() == null ? null : contactsById.get(policy.contactId());
 			if (contact == null) {
 				continue;
 			}
 			SmsCampaignRecipient recipient = toReminderRecipient(contact);
-			if (recipient == null) {
+			if (recipient == null || policy.id() == null || policy.endDate() == null) {
 				continue;
 			}
-			SmsCampaignRecipient existing = recipientsByMobile.putIfAbsent(recipient.getMobile(), recipient);
-			if (existing != null) {
-				recipient = existing;
-			}
+			recipient.setReminderEventKey("policy:" + policy.id() + ":" + policy.endDate());
 			if (policy.policyNumber() != null && !policy.policyNumber().isBlank()) {
-				policyNumbersByMobile.computeIfAbsent(recipient.getMobile(), ignored -> new LinkedHashSet<>())
-						.add(policy.policyNumber().trim());
+				recipient.setPolicyNumber(policy.policyNumber().trim());
 			}
+			recipients.add(recipient);
 		}
-		policyNumbersByMobile.forEach((mobile, policyNumbers) -> {
-			SmsCampaignRecipient recipient = recipientsByMobile.get(mobile);
-			recipient.setPolicyNumber(String.join(", ", policyNumbers));
-		});
-		return List.copyOf(recipientsByMobile.values());
+		return recipients;
+	}
+
+	private SmsCampaignRecipient toBirthdayRecipient(ContactReminderDto contact, LocalDate today) {
+		SmsCampaignRecipient recipient = toReminderRecipient(contact);
+		if (recipient != null) {
+			recipient.setReminderEventKey("birthday:" + contact.id() + ":" + today);
+		}
+		return recipient;
 	}
 
 	private SmsCampaignRecipient toReminderRecipient(ContactReminderDto contact) {
@@ -463,17 +576,30 @@ public class SmsCampaignService {
 		}
 	}
 
-	private void createAndSendAutomatedCampaign(
+	private boolean createAutomatedCampaign(
 			User user,
 			SmsSettings settings,
 			String name,
 			String message,
 			List<SmsCampaignRecipient> recipients,
-			LocalDate eventDate) {
-		if (recipients.isEmpty()
-				|| campaignRepository.existsByOrganizationIdAndNameAndType(
-						settings.getOrganizationId(), name, AUTOMATED_CAMPAIGN_TYPE)) {
-			return;
+			LocalDate eventDate,
+			boolean manual) {
+		List<SmsCampaignRecipient> existing = new ArrayList<>(campaignRepository
+				.findByOrganizationIdAndNameAndType(settings.getOrganizationId(), name, AUTOMATED_CAMPAIGN_TYPE)
+				.stream().flatMap(campaign -> campaign.getRecipients().stream()).toList());
+		List<String> eventKeys = recipients.stream().map(SmsCampaignRecipient::getReminderEventKey).distinct().toList();
+		for (int offset = 0; offset < eventKeys.size(); offset += MAX_RECIPIENTS) {
+			existing.addAll(campaignRepository.findReminderRecipientsByEventKeys(settings.getOrganizationId(),
+					eventKeys.subList(offset, Math.min(offset + MAX_RECIPIENTS, eventKeys.size()))));
+		}
+		List<SmsCampaignRecipient> pending = recipients.stream()
+				.filter(recipient -> existing.stream().noneMatch(previous ->
+						sameReminderEvent(previous, recipient) && !Boolean.TRUE.equals(previous.getProviderRejected())))
+				.collect(java.util.stream.Collectors.toMap(SmsCampaignRecipient::getReminderEventKey,
+						recipient -> recipient, (first, duplicate) -> first, LinkedHashMap::new))
+				.values().stream().toList();
+		if (pending.isEmpty()) {
+			return true;
 		}
 		SmsCampaign campaign = new SmsCampaign();
 		campaign.setOrganizationId(settings.getOrganizationId());
@@ -486,22 +612,38 @@ public class SmsCampaignService {
 		if (sendAt == null) {
 			logger.error("Could not find an allowed SMS sending time for organization {} within the next week.",
 					settings.getOrganizationId());
-			return;
+			if (manual) {
+				throw new ResponseStatusException(HttpStatus.CONFLICT,
+						"No SMS sending time is available within the next week.");
+			}
+			return false;
 		}
 		campaign.setScheduledAt(sendAt.toLocalDateTime());
 		campaign.setCreatedBy(user.getId());
 		campaign.setUpdatedBy(user.getId());
-		recipients.forEach(campaign::addRecipient);
-		if (isWithinSendPolicy(settings, now)) {
-			campaign.setStatus("SENDING");
-			campaignRepository.save(campaign);
-			deliver(campaign, null, eventDate.atStartOfDay());
-			campaignRepository.save(campaign);
-		} else {
-			campaign.setStatus("SCHEDULED");
-			campaign.setNextRunAt(sendAt.toInstant());
-			campaignRepository.save(campaign);
+		pending.forEach(campaign::addRecipient);
+		campaign.setStatus("SCHEDULED");
+		campaign.setNextRunAt(sendAt.toInstant());
+		campaignRepository.save(campaign);
+		return true;
+	}
+
+	private boolean sameReminderEvent(SmsCampaignRecipient previous, SmsCampaignRecipient current) {
+		if (previous.getReminderEventKey() != null) {
+			return previous.getReminderEventKey().equals(current.getReminderEventKey());
 		}
+		if (!previous.getMobile().equals(current.getMobile())) {
+			return false;
+		}
+		if (current.getReminderEventKey().startsWith("birthday:")) {
+			return true;
+		}
+		if (previous.getPolicyNumber() == null || previous.getPolicyNumber().isBlank()
+				|| current.getPolicyNumber() == null || current.getPolicyNumber().isBlank()) {
+			return true;
+		}
+		return Arrays.stream(previous.getPolicyNumber().split(","))
+				.map(String::trim).anyMatch(current.getPolicyNumber()::equals);
 	}
 
 	private ZonedDateTime nextAllowedSendTime(SmsSettings settings, ZonedDateTime from) {
@@ -677,6 +819,7 @@ public class SmsCampaignService {
 			recipient.setSentAt(null);
 			recipient.setError(null);
 			recipient.setProviderMessageId(null);
+			recipient.setProviderRejected(false);
 		}
 
 		boolean providerFailed = false;
@@ -697,6 +840,7 @@ public class SmsCampaignService {
 						recipient.setSentAt(null);
 						recipient.setError(result == null ? "The SMS provider returned no recipient result."
 								: limitError(result.error()));
+						recipient.setProviderRejected(result != null && result.rejected());
 						providerFailed = true;
 					}
 				}
@@ -707,6 +851,7 @@ public class SmsCampaignService {
 					recipient.setStatus("FAILED");
 					recipient.setSentAt(null);
 					recipient.setError(limitError(exception.getMessage()));
+					recipient.setProviderRejected(exception.isNotSubmitted());
 				}
 			}
 		}

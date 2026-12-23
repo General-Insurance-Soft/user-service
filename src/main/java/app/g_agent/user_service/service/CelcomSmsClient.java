@@ -77,18 +77,20 @@ public class CelcomSmsClient {
 				String clientId = correlationIds.get(providerCorrelationId);
 				if (clientId == null) {
 					String mobile = text(item, "mobile");
-					clientId = messages.stream()
+					List<SmsProviderMessage> matching = messages.stream()
 							.filter(message -> message.mobile().equals(mobile))
-							.map(SmsProviderMessage::clientId)
-							.findFirst()
-							.orElse(null);
+							.toList();
+					clientId = matching.size() == 1 ? matching.get(0).clientId() : null;
 				}
 				if (clientId != null) {
 					int responseCode = numeric(item, "respose-code", numeric(item, "response-code", -1));
 					results.put(clientId, new SmsProviderResult(responseCode == 200,
 							text(item, "messageid"), responseCode == 200
 									? null
-									: text(item, "response-description", "Provider rejected this recipient.")));
+									: responseCode > 0
+											? text(item, "response-description", "Provider rejected this recipient.")
+											: "The SMS provider returned an uncertain recipient result.",
+							responseCode > 0 && responseCode != 200));
 				}
 			}
 		}
@@ -120,7 +122,7 @@ public class CelcomSmsClient {
 
 	private void requireConfiguration() {
 		if (apiKey.isBlank() || partnerId.isBlank() || shortcode.isBlank()) {
-			throw new SmsProviderException("SMS provider credentials are not configured.");
+			throw new SmsProviderException("SMS provider credentials are not configured.", true);
 		}
 	}
 
@@ -144,6 +146,9 @@ public class CelcomSmsClient {
 	public record SmsProviderMessage(String clientId, String mobile, String message) {
 	}
 
-	public record SmsProviderResult(boolean accepted, String messageId, String error) {
+	public record SmsProviderResult(boolean accepted, String messageId, String error, boolean rejected) {
+		public SmsProviderResult(boolean accepted, String messageId, String error) {
+			this(accepted, messageId, error, false);
+		}
 	}
 }

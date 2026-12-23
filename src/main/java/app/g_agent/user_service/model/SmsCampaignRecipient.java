@@ -54,6 +54,12 @@ public class SmsCampaignRecipient {
 	@Column(name = "sent_at")
 	private LocalDateTime sentAt;
 
+	@Column(name = "reminder_event_key", length = 100)
+	private String reminderEventKey;
+
+	@Column(name = "provider_rejected")
+	private Boolean providerRejected;
+
 	public Long getId() { return id; }
 	public void setId(Long id) { this.id = id; }
 	public SmsCampaign getCampaign() { return campaign; }
@@ -76,4 +82,8 @@ public class SmsCampaignRecipient {
 	public void setError(String error) { this.error = error; }
 	public LocalDateTime getSentAt() { return sentAt; }
 	public void setSentAt(LocalDateTime sentAt) { this.sentAt = sentAt; }
+	public String getReminderEventKey() { return reminderEventKey; }
+	public void setReminderEventKey(String reminderEventKey) { this.reminderEventKey = reminderEventKey; }
+	public Boolean getProviderRejected() { return providerRejected; }
+	public void setProviderRejected(Boolean providerRejected) { this.providerRejected = providerRejected; }
 }

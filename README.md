@@ -4,6 +4,12 @@
 
 The CRM SMS API is served by user-service at `/api/v1/sms`. It stores tenant-scoped templates and campaigns, sends immediate campaigns through Celcom Africa, and dispatches due scheduled campaigns in the background. Scheduled sends follow the organization's SMS enabled state, configured time zone, send window, blocked weekdays, and campaign retention setting. Calendar-linked schedules use the selected event's time and recurrence.
 
+The SMS page also offers **Run SMS scheduler**. It checks today's enabled birthday and policy-expiry reminders and the organization's due scheduled campaigns. Messages outside the sending window remain queued. Sent or queued events and attempts with uncertain outcomes are not resent; explicit provider rejections and requests known not to have been submitted can be retried. Review campaigns left in `SENDING` and reconcile uncertain failures with the provider before taking further action. Event deduplication depends on retained campaign history; older reminders without event identifiers are matched conservatively by recipient and policy number.
+
+Automated reminders are queued and processed by the scheduled campaign poller (normally within 60 seconds). Scheduled campaigns are marked `SENDING` in a committed transaction before contacting the provider. An interruption can therefore leave a campaign requiring manual review rather than risking a duplicate. Provider acceptance does not guarantee handset delivery.
+
+With schema auto-update disabled, add nullable `sms_campaign.last_attempt_scheduled_at` (datetime), `sms_campaign_recipient.reminder_event_key` (varchar(100)), and `sms_campaign_recipient.provider_rejected` (boolean) before deploying. Stop older scheduler instances before starting the updated version.
+
 Configure the provider in the service environment; do not put account values in source control:
 
 | Environment variable | Purpose |

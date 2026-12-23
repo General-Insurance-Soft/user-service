@@ -70,8 +70,27 @@ class CelcomSmsClientTest {
 		).get("recipient-1");
 
 		assertFalse(result.accepted());
+		assertTrue(result.rejected());
 		assertEquals("Low bulk credits", result.error());
 		server.verify();
+	}
+
+	@Test
+	void treatsUnmatchedProviderResultsAsUncertainWhenMobileIsShared() {
+		RestClient.Builder builder = RestClient.builder();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+		server.expect(requestTo("https://sms.test/api/services/sendbulk"))
+				.andRespond(withSuccess("""
+						{"responses":[{"respose-code":200,"mobile":"254712345678"}]}
+						""", MediaType.APPLICATION_JSON));
+		CelcomSmsClient client = new CelcomSmsClient(builder.build(), "https://sms.test/api/services",
+				"test-key", "partner-test", "TEST");
+		var results = client.sendBulk(List.of(
+				new CelcomSmsClient.SmsProviderMessage("a", "254712345678", "One"),
+				new CelcomSmsClient.SmsProviderMessage("b", "254712345678", "Two")));
+		assertFalse(results.get("a").accepted());
+		assertFalse(results.get("a").rejected());
+		assertFalse(results.get("b").rejected());
 	}
 
 	@Test

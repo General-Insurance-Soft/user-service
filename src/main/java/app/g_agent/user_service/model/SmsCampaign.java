@@ -52,6 +52,9 @@ public class SmsCampaign {
 	@Column(name = "scheduled_at")
 	private LocalDateTime scheduledAt;
 
+	@Column(name = "last_attempt_scheduled_at")
+	private LocalDateTime lastAttemptScheduledAt;
+
 	@Column(name = "recurrence_seed_at")
 	private LocalDateTime recurrenceSeedAt;
 
@@ -107,6 +110,8 @@ public class SmsCampaign {
 	public void setStatus(String status) { this.status = status; }
 	public LocalDateTime getScheduledAt() { return scheduledAt; }
 	public void setScheduledAt(LocalDateTime scheduledAt) { this.scheduledAt = scheduledAt; }
+	public LocalDateTime getLastAttemptScheduledAt() { return lastAttemptScheduledAt; }
+	public void setLastAttemptScheduledAt(LocalDateTime lastAttemptScheduledAt) { this.lastAttemptScheduledAt = lastAttemptScheduledAt; }
 	public LocalDateTime getRecurrenceSeedAt() { return recurrenceSeedAt; }
 	public void setRecurrenceSeedAt(LocalDateTime recurrenceSeedAt) { this.recurrenceSeedAt = recurrenceSeedAt; }
 	public Instant getNextRunAt() { return nextRunAt; }
