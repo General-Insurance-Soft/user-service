@@ -49,8 +49,14 @@ public class SmsSettings {
 	@Column(name = "birthday_messages_enabled", nullable = false)
 	private boolean birthdayMessagesEnabled;
 
+	@Column(name = "birthday_template_id")
+	private Long birthdayTemplateId;
+
 	@Column(name = "policy_expiry_reminders_enabled", nullable = false)
 	private boolean policyExpiryRemindersEnabled;
+
+	@Column(name = "policy_expiry_template_id")
+	private Long policyExpiryTemplateId;
 
 	@Column(name = "policy_expiry_days_before", nullable = false)
 	private int policyExpiryDaysBefore;
@@ -151,12 +157,28 @@ public class SmsSettings {
 		this.birthdayMessagesEnabled = birthdayMessagesEnabled;
 	}
 
+	public Long getBirthdayTemplateId() {
+		return birthdayTemplateId;
+	}
+
+	public void setBirthdayTemplateId(Long birthdayTemplateId) {
+		this.birthdayTemplateId = birthdayTemplateId;
+	}
+
 	public boolean isPolicyExpiryRemindersEnabled() {
 		return policyExpiryRemindersEnabled;
 	}
 
 	public void setPolicyExpiryRemindersEnabled(boolean policyExpiryRemindersEnabled) {
 		this.policyExpiryRemindersEnabled = policyExpiryRemindersEnabled;
+	}
+
+	public Long getPolicyExpiryTemplateId() {
+		return policyExpiryTemplateId;
+	}
+
+	public void setPolicyExpiryTemplateId(Long policyExpiryTemplateId) {
+		this.policyExpiryTemplateId = policyExpiryTemplateId;
 	}
 
 	public int getPolicyExpiryDaysBefore() {

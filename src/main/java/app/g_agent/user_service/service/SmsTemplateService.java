@@ -12,6 +12,7 @@ import app.g_agent.user_service.dto.SmsTemplateRequest;
 import app.g_agent.user_service.model.SmsTemplate;
 import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.SmsTemplateRepository;
+import app.g_agent.user_service.repository.SmsSettingsRepository;
 import jakarta.servlet.http.HttpServletRequest;
 
 @Service
@@ -19,10 +20,13 @@ public class SmsTemplateService {
 
 	private final SmsTemplateRepository templateRepository;
 	private final ContextService contextService;
+	private final SmsSettingsRepository settingsRepository;
 
-	public SmsTemplateService(SmsTemplateRepository templateRepository, ContextService contextService) {
+	public SmsTemplateService(SmsTemplateRepository templateRepository, ContextService contextService,
+			SmsSettingsRepository settingsRepository) {
 		this.templateRepository = templateRepository;
 		this.contextService = contextService;
+		this.settingsRepository = settingsRepository;
 	}
 
 	@Transactional(readOnly = true)
@@ -62,6 +66,11 @@ public class SmsTemplateService {
 		Long organizationId = getCurrentUser(request).getOrganization().getId();
 		SmsTemplate template = templateRepository.findByIdAndOrganizationId(templateId, organizationId)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "SMS template not found."));
+		if (settingsRepository.existsByOrganizationIdAndBirthdayTemplateIdOrOrganizationIdAndPolicyExpiryTemplateId(
+				organizationId, templateId, organizationId, templateId)) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT,
+					"This template is used by automated reminders. Change the reminder settings before deleting it.");
+		}
 		templateRepository.delete(template);
 	}
 

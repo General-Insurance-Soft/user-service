@@ -21,6 +21,7 @@ import app.g_agent.user_service.model.Organization;
 import app.g_agent.user_service.model.SmsTemplate;
 import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.SmsTemplateRepository;
+import app.g_agent.user_service.repository.SmsSettingsRepository;
 import jakarta.servlet.http.HttpServletRequest;
 
 @ExtendWith(MockitoExtension.class)
@@ -31,13 +32,15 @@ class SmsTemplateServiceTest {
 	@Mock
 	private ContextService contextService;
 	@Mock
+	private SmsSettingsRepository settingsRepository;
+	@Mock
 	private HttpServletRequest servletRequest;
 
 	private SmsTemplateService service;
 
 	@BeforeEach
 	void setUp() {
-		service = new SmsTemplateService(templateRepository, contextService);
+		service = new SmsTemplateService(templateRepository, contextService, settingsRepository);
 		Organization organization = new Organization();
 		organization.setId(7L);
 		User user = new User();
@@ -74,5 +77,17 @@ class SmsTemplateServiceTest {
 
 		assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
 		verify(templateRepository, never()).save(org.mockito.ArgumentMatchers.any());
+	}
+
+	@Test
+	void rejectsDeletingTemplateUsedByReminders() {
+		SmsTemplate template = new SmsTemplate();
+		when(templateRepository.findByIdAndOrganizationId(3L, 7L)).thenReturn(Optional.of(template));
+		when(settingsRepository.existsByOrganizationIdAndBirthdayTemplateIdOrOrganizationIdAndPolicyExpiryTemplateId(
+				7L, 3L, 7L, 3L)).thenReturn(true);
+		ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+				() -> service.deleteTemplate(servletRequest, 3L));
+		assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+		verify(templateRepository, never()).delete(template);
 	}
 }

@@ -18,6 +18,7 @@ import app.g_agent.user_service.dto.SmsSettingsRequest;
 import app.g_agent.user_service.model.SmsSettings;
 import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.SmsSettingsRepository;
+import app.g_agent.user_service.repository.SmsTemplateRepository;
 import jakarta.servlet.http.HttpServletRequest;
 
 @Service
@@ -25,10 +26,13 @@ public class SmsSettingsService {
 
 	private final SmsSettingsRepository smsSettingsRepository;
 	private final ContextService contextService;
+	private final SmsTemplateRepository templateRepository;
 
-	public SmsSettingsService(SmsSettingsRepository smsSettingsRepository, ContextService contextService) {
+	public SmsSettingsService(SmsSettingsRepository smsSettingsRepository, ContextService contextService,
+			SmsTemplateRepository templateRepository) {
 		this.smsSettingsRepository = smsSettingsRepository;
 		this.contextService = contextService;
+		this.templateRepository = templateRepository;
 	}
 
 	@Transactional(readOnly = true)
@@ -46,7 +50,7 @@ public class SmsSettingsService {
 		if (smsSettingsRepository.existsByOrganizationId(organizationId)) {
 			throw new ResponseStatusException(HttpStatus.CONFLICT, "SMS settings already exist for this organization.");
 		}
-		validateSettings(settingsRequest);
+		validateSettings(settingsRequest, organizationId);
 		SmsSettings settings = new SmsSettings();
 		settings.setOrganizationId(organizationId);
 		settings.setCreatedBy(user.getId());
@@ -62,7 +66,7 @@ public class SmsSettingsService {
 		Long organizationId = user.getOrganization().getId();
 		SmsSettings settings = smsSettingsRepository.findByIdAndOrganizationId(settingsId, organizationId)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "SMS settings not found."));
-		validateSettings(settingsRequest);
+		validateSettings(settingsRequest, organizationId);
 		applySettings(settings, settingsRequest);
 		settings.setUpdatedBy(user.getId());
 		return toDto(smsSettingsRepository.save(settings));
@@ -76,7 +80,7 @@ public class SmsSettingsService {
 		smsSettingsRepository.delete(settings);
 	}
 
-	private void validateSettings(SmsSettingsRequest request) {
+	private void validateSettings(SmsSettingsRequest request, Long organizationId) {
 		try {
 			ZoneId.of(request.timeZone().trim());
 		} catch (DateTimeException exception) {
@@ -99,6 +103,15 @@ public class SmsSettingsService {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
 					"Add an international phone number to receive low-credit alerts.");
 		}
+		validateTemplate(request.birthdayTemplateId(), organizationId);
+		validateTemplate(request.policyExpiryTemplateId(), organizationId);
+	}
+
+	private void validateTemplate(Long templateId, Long organizationId) {
+		if (templateId != null && templateRepository.findByIdAndOrganizationId(templateId, organizationId).isEmpty()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+					"Selected SMS template was not found for this organization.");
+		}
 	}
 
 	private void applySettings(SmsSettings settings, SmsSettingsRequest request) {
@@ -112,7 +125,9 @@ public class SmsSettingsService {
 				.map(DayOfWeek::name)
 				.collect(Collectors.joining(",")));
 		settings.setBirthdayMessagesEnabled(request.birthdayMessagesEnabled());
+		settings.setBirthdayTemplateId(request.birthdayTemplateId());
 		settings.setPolicyExpiryRemindersEnabled(request.policyExpiryRemindersEnabled());
+		settings.setPolicyExpiryTemplateId(request.policyExpiryTemplateId());
 		settings.setPolicyExpiryDaysBefore(request.policyExpiryDaysBefore());
 		settings.setLowCreditAlertsEnabled(request.lowCreditAlertsEnabled());
 		settings.setLowCreditThreshold(request.lowCreditThreshold());
@@ -132,7 +147,8 @@ public class SmsSettingsService {
 				settings.isBirthdayMessagesEnabled(),
 				settings.isPolicyExpiryRemindersEnabled(), settings.getPolicyExpiryDaysBefore(),
 				settings.isLowCreditAlertsEnabled(), settings.getLowCreditThreshold(), settings.getCreditAlertPhone(),
-				settings.getRetentionDays(), settings.getUpdatedAt());
+				settings.getRetentionDays(), settings.getUpdatedAt(), settings.getBirthdayTemplateId(),
+				settings.getPolicyExpiryTemplateId());
 	}
 
 	private User getCurrentUser(HttpServletRequest request) {

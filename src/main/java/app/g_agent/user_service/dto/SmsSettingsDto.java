@@ -19,5 +19,7 @@ public record SmsSettingsDto(
 		int lowCreditThreshold,
 		String creditAlertPhone,
 		Integer retentionDays,
-		LocalDateTime updatedAt) {
+		LocalDateTime updatedAt,
+		Long birthdayTemplateId,
+		Long policyExpiryTemplateId) {
 }

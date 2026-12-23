@@ -24,5 +24,7 @@ public record SmsSettingsRequest(
 		@Min(0) @Max(10000000) int lowCreditThreshold,
 		@Pattern(regexp = "^$|^\\+[1-9][0-9]{7,14}$", message = "Use an international phone number, for example +254700000000")
 		@Size(max = 20) String creditAlertPhone,
-		@Min(1) @Max(3650) Integer retentionDays) {
+		@Min(1) @Max(3650) Integer retentionDays,
+		Long birthdayTemplateId,
+		Long policyExpiryTemplateId) {
 }

@@ -19,6 +19,9 @@ public interface SmsSettingsRepository extends JpaRepository<SmsSettings, Long> 
 
 	boolean existsByOrganizationId(Long organizationId);
 
+	boolean existsByOrganizationIdAndBirthdayTemplateIdOrOrganizationIdAndPolicyExpiryTemplateId(
+			Long birthdayOrganizationId, Long birthdayTemplateId, Long expiryOrganizationId, Long expiryTemplateId);
+
 	@Lock(LockModeType.PESSIMISTIC_WRITE)
 	@Query("SELECT settings FROM SmsSettings settings WHERE settings.organizationId = :organizationId")
 	Optional<SmsSettings> findByOrganizationIdForUpdate(@Param("organizationId") Long organizationId);

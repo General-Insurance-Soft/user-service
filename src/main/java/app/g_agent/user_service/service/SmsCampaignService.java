@@ -50,6 +50,7 @@ import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.CalendarEventRepository;
 import app.g_agent.user_service.repository.SmsCampaignRepository;
 import app.g_agent.user_service.repository.SmsSettingsRepository;
+import app.g_agent.user_service.repository.SmsTemplateRepository;
 import app.g_agent.user_service.repository.UserRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import net.fortuna.ical4j.model.DateTime;
@@ -79,6 +80,7 @@ public class SmsCampaignService {
 	private final JwtService jwtService;
 	private final ContactReminderClient contactReminderClient;
 	private final PolicyReminderClient policyReminderClient;
+	private final SmsTemplateRepository templateRepository;
 
 	public SmsCampaignService(SmsCampaignRepository campaignRepository,
 			SmsSettingsRepository settingsRepository,
@@ -88,7 +90,8 @@ public class SmsCampaignService {
 			UserRepository userRepository,
 			JwtService jwtService,
 			ContactReminderClient contactReminderClient,
-			PolicyReminderClient policyReminderClient) {
+			PolicyReminderClient policyReminderClient,
+			SmsTemplateRepository templateRepository) {
 		this.campaignRepository = campaignRepository;
 		this.settingsRepository = settingsRepository;
 		this.eventRepository = eventRepository;
@@ -98,6 +101,7 @@ public class SmsCampaignService {
 		this.jwtService = jwtService;
 		this.contactReminderClient = contactReminderClient;
 		this.policyReminderClient = policyReminderClient;
+		this.templateRepository = templateRepository;
 	}
 
 	@Transactional(readOnly = true)
@@ -276,6 +280,14 @@ public class SmsCampaignService {
 				logger.error("Skipping policy expiry reminders for organization {} because the lead time is invalid.",
 						settings.getOrganizationId());
 			}
+			String birthdayMessage = sendBirthday
+					? reminderMessage(settings.getBirthdayTemplateId(), settings.getOrganizationId(), BIRTHDAY_MESSAGE)
+					: null;
+			String expiryMessage = sendExpiry
+					? reminderMessage(settings.getPolicyExpiryTemplateId(), settings.getOrganizationId(), POLICY_EXPIRY_MESSAGE)
+					: null;
+			sendBirthday = sendBirthday && birthdayMessage != null;
+			sendExpiry = sendExpiry && expiryMessage != null;
 			if (!sendBirthday && !sendExpiry) {
 				continue;
 			}
@@ -309,7 +321,7 @@ public class SmsCampaignService {
 							.values().stream().toList();
 					createAndSendAutomatedCampaign(
 							automationUser, settings, birthdayCampaignName(today),
-							BIRTHDAY_MESSAGE, birthdayRecipients, today);
+							birthdayMessage, birthdayRecipients, today);
 					settings.setLastBirthdayReminderDate(today);
 				} catch (FeignException exception) {
 					logger.error("Unable to fetch birthday contacts for organization {}.",
@@ -329,7 +341,7 @@ public class SmsCampaignService {
 							expiringPolicies, contactsById);
 					createAndSendAutomatedCampaign(
 							automationUser, settings, policyExpiryCampaignName(today),
-							POLICY_EXPIRY_MESSAGE, expiryRecipients, expiryDate);
+							expiryMessage, expiryRecipients, expiryDate);
 					settings.setLastPolicyExpiryReminderDate(today);
 				} catch (FeignException exception) {
 					logger.error("Unable to fetch expiring policies for SMS reminders in organization {}.",
@@ -338,6 +350,18 @@ public class SmsCampaignService {
 			}
 			settingsRepository.save(settings);
 		}
+	}
+
+	private String reminderMessage(Long templateId, Long organizationId, String defaultMessage) {
+		if (templateId == null) {
+			return defaultMessage;
+		}
+		return templateRepository.findByIdAndOrganizationId(templateId, organizationId)
+				.map(template -> template.getMessage())
+				.orElseGet(() -> {
+					logger.error("SMS reminder template {} is unavailable for organization {}.", templateId, organizationId);
+					return null;
+				});
 	}
 
 	private Map<Long, ContactReminderDto> fetchOrganizationContacts(String authorization) {
@@ -454,7 +478,7 @@ public class SmsCampaignService {
 		SmsCampaign campaign = new SmsCampaign();
 		campaign.setOrganizationId(settings.getOrganizationId());
 		campaign.setName(name);
-		campaign.setMessage(message);
+		campaign.setMessage(message.replace("[event_date]", eventDate.toString()));
 		campaign.setType(AUTOMATED_CAMPAIGN_TYPE);
 		campaign.setTimeZone(settings.getTimeZone());
 		ZonedDateTime now = ZonedDateTime.now(ZoneId.of(settings.getTimeZone()));

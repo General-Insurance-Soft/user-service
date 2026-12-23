@@ -41,11 +41,13 @@ import app.g_agent.user_service.model.CalendarEvent;
 import app.g_agent.user_service.model.Organization;
 import app.g_agent.user_service.model.SmsCampaign;
 import app.g_agent.user_service.model.SmsSettings;
+import app.g_agent.user_service.model.SmsTemplate;
 import app.g_agent.user_service.model.User;
 import app.g_agent.user_service.repository.CalendarEventRepository;
 import app.g_agent.user_service.repository.SmsCampaignRepository;
 import app.g_agent.user_service.repository.SmsSettingsRepository;
 import app.g_agent.user_service.repository.UserRepository;
+import app.g_agent.user_service.repository.SmsTemplateRepository;
 import jakarta.servlet.http.HttpServletRequest;
 
 @ExtendWith(MockitoExtension.class)
@@ -70,6 +72,8 @@ class SmsCampaignServiceTest {
 	@Mock
 	private PolicyReminderClient policyReminderClient;
 	@Mock
+	private SmsTemplateRepository templateRepository;
+	@Mock
 	private HttpServletRequest servletRequest;
 
 	private SmsCampaignService service;
@@ -80,7 +84,7 @@ class SmsCampaignServiceTest {
 	void setUp() {
 		service = new SmsCampaignService(campaignRepository, settingsRepository, eventRepository,
 				celcomSmsClient, contextService, userRepository, jwtService,
-				contactReminderClient, policyReminderClient);
+				contactReminderClient, policyReminderClient, templateRepository);
 		settings = new SmsSettings();
 		settings.setOrganizationId(7L);
 		settings.setEnabled(true);
@@ -135,6 +139,10 @@ class SmsCampaignServiceTest {
 	void sendsPolicyExpiryReminderForPoliciesEndingOnConfiguredReminderDate() {
 		settings.setPolicyExpiryRemindersEnabled(true);
 		settings.setPolicyExpiryDaysBefore(30);
+		settings.setPolicyExpiryTemplateId(12L);
+		SmsTemplate template = new SmsTemplate();
+		template.setMessage("Dear [first_name], [policy_number] expires [event_date].");
+		when(templateRepository.findByIdAndOrganizationId(12L, 7L)).thenReturn(Optional.of(template));
 		when(settingsRepository.findAll()).thenReturn(List.of(settings));
 		when(settingsRepository.findByOrganizationIdForUpdate(7L)).thenReturn(Optional.of(settings));
 		when(userRepository.findByOrganizationId(7L)).thenReturn(Optional.of(List.of(user)));
@@ -149,8 +157,7 @@ class SmsCampaignServiceTest {
 		when(celcomSmsClient.sendBulk(any())).thenAnswer(invocation -> {
 			@SuppressWarnings("unchecked")
 			List<CelcomSmsClient.SmsProviderMessage> messages = invocation.getArgument(0);
-			assertEquals("Hello Ada, your policy POL-15 expires on " + expiryDate
-					+ ". Please contact us to discuss renewal.", messages.get(0).message());
+			assertEquals("Dear Ada, POL-15 expires " + expiryDate + ".", messages.get(0).message());
 			return Map.of(messages.get(0).clientId(),
 					new CelcomSmsClient.SmsProviderResult(true, "provider-expiry", null));
 		});
@@ -158,6 +165,59 @@ class SmsCampaignServiceTest {
 		service.dispatchAutomatedReminders();
 
 		verify(policyReminderClient).getPoliciesExpiringOn("Bearer internal-token", expiryDate);
+	}
+
+	@Test
+	void queuesSelectedBirthdayTemplateAndKeepsEventDateWhenSentLater() {
+		settings.setBirthdayMessagesEnabled(true);
+		settings.setBirthdayTemplateId(13L);
+		settings.setBlockedDays(java.time.ZonedDateTime.now(ZoneId.of("UTC")).getDayOfWeek().name());
+		SmsTemplate template = new SmsTemplate();
+		template.setMessage("Happy birthday [first_name] on [event_date]!");
+		when(templateRepository.findByIdAndOrganizationId(13L, 7L)).thenReturn(Optional.of(template));
+		when(settingsRepository.findAll()).thenReturn(List.of(settings));
+		when(settingsRepository.findByOrganizationIdForUpdate(7L)).thenReturn(Optional.of(settings));
+		when(userRepository.findByOrganizationId(7L)).thenReturn(Optional.of(List.of(user)));
+		when(jwtService.getTokenUserResponse(user)).thenReturn(tokenResponse("internal-token"));
+		LocalDate today = LocalDate.now(ZoneId.of("UTC"));
+		when(contactReminderClient.getContacts("Bearer internal-token", 0, 500))
+				.thenReturn(new ContactReminderPageDto(List.of(new ContactReminderDto(
+						21L, "Ada", "", "Lovelace", "0799000111", today)), 1));
+		when(campaignRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+		service.dispatchAutomatedReminders();
+
+		ArgumentCaptor<SmsCampaign> captor = ArgumentCaptor.forClass(SmsCampaign.class);
+		verify(campaignRepository).save(captor.capture());
+		SmsCampaign campaign = captor.getValue();
+		assertEquals("SCHEDULED", campaign.getStatus());
+		assertEquals("Happy birthday [first_name] on " + today + "!", campaign.getMessage());
+		settings.setBlockedDays("");
+		when(campaignRepository.findDueCampaigns(any(), any())).thenReturn(List.of(campaign));
+		when(celcomSmsClient.sendBulk(any())).thenAnswer(invocation -> {
+			@SuppressWarnings("unchecked")
+			List<CelcomSmsClient.SmsProviderMessage> messages = invocation.getArgument(0);
+			assertEquals("Happy birthday Ada on " + today + "!", messages.get(0).message());
+			return Map.of(messages.get(0).clientId(),
+					new CelcomSmsClient.SmsProviderResult(true, "id", null));
+		});
+		service.dispatchDueCampaigns();
+	}
+
+	@Test
+	void doesNotSendOrMarkProcessedWhenSelectedTemplateIsUnavailable() {
+		settings.setBirthdayMessagesEnabled(true);
+		settings.setBirthdayTemplateId(99L);
+		when(settingsRepository.findAll()).thenReturn(List.of(settings));
+		when(settingsRepository.findByOrganizationIdForUpdate(7L)).thenReturn(Optional.of(settings));
+		when(templateRepository.findByIdAndOrganizationId(99L, 7L)).thenReturn(Optional.empty());
+
+		service.dispatchAutomatedReminders();
+
+		assertEquals(null, settings.getLastBirthdayReminderDate());
+		verify(celcomSmsClient, never()).sendBulk(any());
+		verify(contactReminderClient, never()).getContacts(any(), org.mockito.ArgumentMatchers.anyInt(),
+				org.mockito.ArgumentMatchers.anyInt());
 	}
 
 	@Test

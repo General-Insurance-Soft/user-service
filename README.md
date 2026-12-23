@@ -15,6 +15,12 @@ Configure the provider in the service environment; do not put account values in 
 | `SMS_SCHEDULER_DELAY_MS` | Scheduled campaign polling delay; defaults to 60 seconds |
 | `SPRING_JPA_HIBERNATE_DDL_AUTO` | Schema mode; defaults to `update` so scheduled campaigns and settings survive service restarts |
 
+Linux set up example
+
+export CELCOM_API_KEY="your-api-key"
+export CELCOM_PARTNER_ID="your-partner-id"
+export CELCOM_SHORTCODE="123456"
+
 Provider documentation: [Celcom Africa SMS API](https://www.celcomafrica.com/developers).
 
 No live provider request is made by the automated tests.
