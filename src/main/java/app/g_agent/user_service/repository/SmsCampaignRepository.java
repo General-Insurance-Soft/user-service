@@ -19,6 +19,29 @@ public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> 
 	void deleteByOrganizationIdAndCreatedAtBeforeAndStatusNot(
 			Long organizationId, LocalDateTime createdAt, String status);
 
+	@Query("""
+			SELECT COUNT(recipient) FROM SmsCampaignRecipient recipient
+			JOIN recipient.campaign campaign
+			WHERE campaign.organizationId = :organizationId
+				AND recipient.status = 'SENT'
+				AND (
+					(recipient.sentAt >= :from AND recipient.sentAt < :to)
+					OR (recipient.sentAt IS NULL AND campaign.updatedAt >= :from AND campaign.updatedAt < :to)
+				)
+			""")
+	long countSentRecipientsByOrganizationAndSentAt(
+			@Param("organizationId") Long organizationId,
+			@Param("from") LocalDateTime from,
+			@Param("to") LocalDateTime to);
+
+	@Query("""
+			SELECT COUNT(recipient) FROM SmsCampaignRecipient recipient
+			JOIN recipient.campaign campaign
+			WHERE campaign.organizationId = :organizationId
+				AND recipient.status = 'SENT'
+			""")
+	long countSentRecipientsByOrganization(@Param("organizationId") Long organizationId);
+
 	@Lock(LockModeType.PESSIMISTIC_WRITE)
 	@Query("""
 			SELECT campaign FROM SmsCampaign campaign

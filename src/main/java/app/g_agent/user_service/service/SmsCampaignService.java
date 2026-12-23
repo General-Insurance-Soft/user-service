@@ -4,6 +4,7 @@ import java.text.ParseException;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -47,6 +48,7 @@ public class SmsCampaignService {
 
 	private static final int MAX_RECIPIENTS = 500;
 	private static final int PROVIDER_BATCH_SIZE = 100;
+	private static final String DEFAULT_TIME_ZONE = "Africa/Nairobi";
 	private static final DateTimeFormatter ICAL_DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
 	private static final Pattern MOBILE_PATTERN = Pattern.compile("^\\+?[1-9][0-9]{7,14}$");
 
@@ -76,11 +78,28 @@ public class SmsCampaignService {
 				.toList();
 	}
 
+	@Transactional(readOnly = true)
+	public long getSentCount(HttpServletRequest request, LocalDate from, LocalDate to) {
+		if (from == null && to == null) {
+			Long organizationId = getCurrentUser(request).getOrganization().getId();
+			return campaignRepository.countSentRecipientsByOrganization(organizationId);
+		}
+		if (from == null || to == null || to.isBefore(from)) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "A valid from/to date range is required.");
+		}
+		Long organizationId = getCurrentUser(request).getOrganization().getId();
+		return campaignRepository.countSentRecipientsByOrganizationAndSentAt(
+				organizationId, from.atStartOfDay(), to.plusDays(1).atStartOfDay());
+	}
+
 	@Transactional
 	public SmsCampaignDto sendNow(HttpServletRequest request, SmsCampaignRequest input) {
 		User user = getCurrentUser(request);
 		Long organizationId = user.getOrganization().getId();
-		SmsSettings settings = requireEnabledSettings(organizationId);
+		SmsSettings settings = getSettingsOrDefault(organizationId);
+		if (!settings.isEnabled()) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "SMS delivery is turned off for this organization.");
+		}
 		if (!isWithinSendPolicy(settings, ZonedDateTime.now(ZoneId.of(settings.getTimeZone())))) {
 			throw new ResponseStatusException(HttpStatus.CONFLICT,
 					"SMS cannot be sent now because it is outside the configured sending window or on a blocked day.");
@@ -97,7 +116,10 @@ public class SmsCampaignService {
 	public SmsCampaignDto schedule(HttpServletRequest request, SmsCampaignRequest input) {
 		User user = getCurrentUser(request);
 		Long organizationId = user.getOrganization().getId();
-		requireEnabledSettings(organizationId);
+		SmsSettings settings = getSettingsOrDefault(organizationId);
+		if (!settings.isEnabled()) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "SMS delivery is turned off for this organization.");
+		}
 
 		SmsCampaign campaign = createCampaign(user, input, "SCHEDULED");
 		ZoneId zone = ZoneId.of(campaign.getTimeZone());
@@ -138,8 +160,8 @@ public class SmsCampaignService {
 	public void dispatchDueCampaigns() {
 		List<SmsCampaign> dueCampaigns = campaignRepository.findDueCampaigns(Instant.now(), PageRequest.of(0, 20));
 		for (SmsCampaign campaign : dueCampaigns) {
-			SmsSettings settings = getSettings(campaign.getOrganizationId());
-			if (settings == null || !settings.isEnabled()) {
+			SmsSettings settings = getSettingsOrDefault(campaign.getOrganizationId());
+			if (!settings.isEnabled()) {
 				continue;
 			}
 
@@ -235,7 +257,7 @@ public class SmsCampaignService {
 				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a scheduled date and time.");
 			}
 			String timeZone = input.timeZone() == null || input.timeZone().isBlank()
-					? getSettings(campaign.getOrganizationId()).getTimeZone()
+					? getSettingsOrDefault(campaign.getOrganizationId()).getTimeZone()
 					: input.timeZone().trim();
 			ZoneId zone;
 			try {
@@ -296,21 +318,22 @@ public class SmsCampaignService {
 		return value == null || value.isBlank() ? "" : value.trim();
 	}
 
-	private SmsSettings requireEnabledSettings(Long organizationId) {
-		SmsSettings settings = getSettings(organizationId);
-		if (settings == null) {
-			throw new ResponseStatusException(HttpStatus.CONFLICT,
-					"Configure SMS delivery settings before sending or scheduling messages.");
-		}
-		if (!settings.isEnabled()) {
-			throw new ResponseStatusException(HttpStatus.CONFLICT,
-					"Enable SMS delivery in General System Settings before sending messages.");
-		}
-		return settings;
-	}
-
 	private SmsSettings getSettings(Long organizationId) {
 		return settingsRepository.findByOrganizationIdOrderById(organizationId).stream().findFirst().orElse(null);
+	}
+
+	private SmsSettings getSettingsOrDefault(Long organizationId) {
+		SmsSettings settings = getSettings(organizationId);
+		if (settings != null) {
+			return settings;
+		}
+		SmsSettings defaults = new SmsSettings();
+		defaults.setEnabled(true);
+		defaults.setTimeZone(DEFAULT_TIME_ZONE);
+		defaults.setSendWindowStart(LocalDateTime.MIN.toLocalTime());
+		defaults.setSendWindowEnd(LocalDateTime.MAX.toLocalTime());
+		defaults.setBlockedDays("");
+		return defaults;
 	}
 
 	private boolean isWithinSendPolicy(SmsSettings settings, ZonedDateTime currentTime) {
@@ -343,6 +366,7 @@ public class SmsCampaignService {
 			messages.add(new CelcomSmsClient.SmsProviderMessage(clientId, recipient.getMobile(), message));
 			recipientsById.put(clientId, recipient);
 			recipient.setStatus("SENDING");
+			recipient.setSentAt(null);
 			recipient.setError(null);
 			recipient.setProviderMessageId(null);
 		}
@@ -358,9 +382,11 @@ public class SmsCampaignService {
 					CelcomSmsClient.SmsProviderResult result = results.get(message.clientId());
 					if (result != null && result.accepted()) {
 						recipient.setStatus("SENT");
+						recipient.setSentAt(LocalDateTime.now());
 						recipient.setProviderMessageId(result.messageId());
 					} else {
 						recipient.setStatus("FAILED");
+						recipient.setSentAt(null);
 						recipient.setError(result == null ? "The SMS provider returned no recipient result."
 								: limitError(result.error()));
 						providerFailed = true;
@@ -371,6 +397,7 @@ public class SmsCampaignService {
 				for (CelcomSmsClient.SmsProviderMessage message : batch) {
 					SmsCampaignRecipient recipient = recipientsById.get(message.clientId());
 					recipient.setStatus("FAILED");
+					recipient.setSentAt(null);
 					recipient.setError(limitError(exception.getMessage()));
 				}
 			}

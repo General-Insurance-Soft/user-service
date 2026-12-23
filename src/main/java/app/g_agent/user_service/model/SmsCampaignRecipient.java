@@ -1,5 +1,7 @@
 package app.g_agent.user_service.model;
 
+import java.time.LocalDateTime;
+
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -46,6 +48,9 @@ public class SmsCampaignRecipient {
 	@Column(name = "error", length = 255)
 	private String error;
 
+	@Column(name = "sent_at")
+	private LocalDateTime sentAt;
+
 	public Long getId() { return id; }
 	public void setId(Long id) { this.id = id; }
 	public SmsCampaign getCampaign() { return campaign; }
@@ -64,4 +69,6 @@ public class SmsCampaignRecipient {
 	public void setProviderMessageId(String providerMessageId) { this.providerMessageId = providerMessageId; }
 	public String getError() { return error; }
 	public void setError(String error) { this.error = error; }
+	public LocalDateTime getSentAt() { return sentAt; }
+	public void setSentAt(LocalDateTime sentAt) { this.sentAt = sentAt; }
 }
