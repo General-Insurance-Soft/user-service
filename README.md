@@ -30,3 +30,9 @@ export CELCOM_SHORTCODE="123456"
 Provider documentation: [Celcom Africa SMS API](https://www.celcomafrica.com/developers).
 
 No live provider request is made by the automated tests.
+
+## Notifications
+
+The notification bell refreshes every five minutes. It reports policies expiring within 14 days; scheduled SMS and default-calendar events (including enabled public holidays) in the next three days; recent SMS failures (last seven days); campaigns stuck in Sending for more than five minutes; and low SMS credits when the low-credit alert setting is enabled. SMS balance lookup and policy service failures appear as warnings rather than an empty success state. SMS issue notifications and policy expiry summaries reappear each day while applicable; each scheduled campaign occurrence or calendar event is shown once.
+
+Read status belongs to each user and organization and is stored in the `notification_read` table. Opening a notification marks it read; mark-all applies to the notifications currently loaded. With schema auto-update disabled, provision this table from the `NotificationRead` entity, including its unique organization/user/key constraint. Deploy the updated policy-service alongside user-service.

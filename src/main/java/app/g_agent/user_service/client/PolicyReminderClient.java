@@ -17,4 +17,8 @@ public interface PolicyReminderClient {
 	List<PolicyExpiryReminderDto> getPoliciesExpiringOn(
 			@RequestHeader("Authorization") String authorization,
 			@RequestParam("endDate") LocalDate endDate);
+
+	@GetMapping("/reminders/expiring-count")
+	long countExpiringPolicies(@RequestHeader("Authorization") String authorization,
+			@RequestParam("from") String from, @RequestParam("to") String to);
 }

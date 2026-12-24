@@ -28,6 +28,7 @@ import app.g_agent.user_service.client.ContactReminderClient;
 import app.g_agent.user_service.client.PolicyReminderClient;
 import app.g_agent.user_service.model.SmsCampaign;
 import app.g_agent.user_service.model.SmsCampaignRecipient;
+import app.g_agent.user_service.model.NotificationRead;
 import app.g_agent.user_service.service.CelcomSmsClient;
 import app.g_agent.user_service.service.ContextService;
 import app.g_agent.user_service.service.JwtService;
@@ -51,6 +52,8 @@ class SmsCampaignRepositoryTest {
 	private CalendarEventRepository eventRepository;
 	@Autowired
 	private PlatformTransactionManager transactionManager;
+	@Autowired
+	private NotificationReadRepository notificationReads;
 
 	@Test
 	void queriesDueAndRejectedCampaignsAndReminderKeysWithinOrganization() {
@@ -66,7 +69,9 @@ class SmsCampaignRepositoryTest {
 		repository.saveAndFlush(other);
 
 		SmsCampaign reminder = campaign(7L, "AUTOMATED", "COMPLETED");
-		reminder.addRecipient(recipient("policy:15:2026-12-19", false));
+		SmsCampaignRecipient sent = recipient("policy:15:2026-12-19", false);
+		sent.setStatus("SENT");
+		reminder.addRecipient(sent);
 		repository.saveAndFlush(reminder);
 
 		assertEquals(List.of(own.getId()), repository.findDueCampaignIdsForOrganization(7L, Instant.now()));
@@ -74,6 +79,18 @@ class SmsCampaignRepositoryTest {
 				.stream().map(SmsCampaign::getId).toList());
 		assertEquals(1, repository.findReminderRecipientsByEventKeys(7L, List.of("policy:15:2026-12-19")).size());
 		assertEquals(0, repository.findReminderRecipientsByEventKeys(8L, List.of("policy:15:2026-12-19")).size());
+		assertEquals(List.of(own.getId()), repository.findNotificationCampaigns(7L, Instant.now().plusSeconds(60),
+				LocalDateTime.now().minusDays(7)).stream().map(SmsCampaign::getId).toList());
+	}
+
+	@Test
+	void notificationReadsAreIsolatedByUserAndOrganization() {
+		notificationReads.saveAll(List.of(new NotificationRead(7L, 5L, "event"),
+				new NotificationRead(7L, 6L, "event"), new NotificationRead(8L, 5L, "other")));
+		assertEquals(1, notificationReads.findByOrganizationIdAndUserIdAndNotificationKeyIn(
+				7L, 5L, List.of("event", "other")).size());
+		assertEquals(0, notificationReads.findByOrganizationIdAndUserIdAndNotificationKeyIn(
+				8L, 5L, List.of("event")).size());
 	}
 
 	@Test

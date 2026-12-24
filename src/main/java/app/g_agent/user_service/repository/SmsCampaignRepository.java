@@ -16,6 +16,18 @@ import app.g_agent.user_service.model.SmsCampaignRecipient;
 
 public interface SmsCampaignRepository extends JpaRepository<SmsCampaign, Long> {
 	List<SmsCampaign> findTop100ByOrganizationIdOrderByCreatedAtDesc(Long organizationId);
+	@Query("""
+			SELECT DISTINCT c FROM SmsCampaign c WHERE c.organizationId = :organizationId AND (
+				(c.status = 'SCHEDULED' AND c.nextRunAt <= :until)
+				OR c.status = 'SENDING'
+				OR (c.updatedAt >= :failureCutoff AND (
+					c.status IN ('FAILED', 'PARTIAL')
+					OR EXISTS (SELECT r.id FROM SmsCampaignRecipient r
+						WHERE r.campaign = c AND r.status = 'FAILED'))))
+			ORDER BY c.createdAt DESC
+			""")
+	List<SmsCampaign> findNotificationCampaigns(@Param("organizationId") Long organizationId,
+			@Param("until") Instant until, @Param("failureCutoff") LocalDateTime failureCutoff);
 	Optional<SmsCampaign> findByIdAndOrganizationId(Long id, Long organizationId);
 	List<SmsCampaign> findByOrganizationIdAndNameAndType(Long organizationId, String name, String type);
 	@Query("""
